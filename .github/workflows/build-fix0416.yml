@@ -102,8 +102,7 @@ jobs:
         run: |
           npm i -g pnpm@10
           pnpm install --frozen-lockfile
-          pnpm build
-          cargo build --release --manifest-path src-tauri/Cargo.toml --bin 10RemoteHub
+          pnpm tauri build --no-bundle
 
       - name: Show artifact info
         shell: bash
