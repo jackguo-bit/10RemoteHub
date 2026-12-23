@@ -1,0 +1,119 @@
+name: build-10remotehub-fix0416
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply 0416:0300 auto-rebond patch
+        shell: bash
+        run: |
+          cat > /tmp/rebond-0416-0300.patch <<'PATCH_EOF'
+          diff --git a/v1/crates/ble-hci-direct/src/collector.rs b/v1/crates/ble-hci-direct/src/collector.rs
+          index 569b6cb..09e3a9a 100644
+          --- a/v1/crates/ble-hci-direct/src/collector.rs
+          +++ b/v1/crates/ble-hci-direct/src/collector.rs
+          @@ -4363,21 +4363,25 @@ fn run_ble_supervisor(
+                                                   Some(auto_deadline),
+                                               )
+                                           };
+          +                                // 0416:0300 / XFRD0N_M_R03_1483_56941: after ending the link the
+          +                                // remote wipes its own pairing key, yet on most wake-ups it does not
+          +                                // answer LL_ENC_REQ with 0x06 (Key Missing) — it just goes silent
+          +                                // until the supervision timeout (HCI reason 0x08). Everything in
+          +                                // `saved` comes from start_saved_encryption, so any Err here is a
+          +                                // stale-bond encryption failure: re-pair on a fresh link (mirrors
+          +                                // the user-initiated connect path), and treat a missing local key
+          +                                // as "pair now" instead of a plain link.
+          +                                let mut needs_rebond = rec.ltk_hex.is_empty();
+                                           if let Err(e) = saved {
+                                               l.diag.line(&format!(
+          -                                        "auto-reconnect {} saved encryption failed: {e}",
+          +                                        "auto-reconnect {} saved encryption failed: {e}; re-pairing",
+                                                   rec.address
+                                               ));
+          -                                    // Pair again ONLY when the remote explicitly refused the saved
+          -                                    // key (HCI status 0x06 = PIN or Key Missing); transient link
+          -                                    // drops, timeouts, or LL collisions retry the connection right away.
+          -                                    if !e.contains("status=0x06") {
+          -                                        return Err(e);
+          -                                    }
+          -                                    // Drop the link that just failed LL_ENC_REQ(0x06) and open a
+          -                                    // fresh LE connection before running SMP Pairing Request;
+          -                                    // remotes like Chromecast (18D1:9450) ignore SMP on a link
+          -                                    // whose encryption already failed with 0x06.
+          +                                    needs_rebond = true;
+          +                                }
+          +                                if needs_rebond {
+          +                                    // Drop the link whose encryption failed and open a fresh LE
+          +                                    // connection before running SMP Pairing Request.
+                                               drop(conn_guard.take());
+                                               std::thread::sleep(Duration::from_millis(160));
+                                               let fresh_ch = l
+          @@ -4406,6 +4410,9 @@ fn run_ble_supervisor(
+                                                   &no_cancel,
+                                                   Some(auto_deadline),
+                                               )?;
+          +                                    if repaired_bond.is_some() {
+          +                                        l.diag.line("auto-reconnect: re-paired, new bond pending save");
+          +                                    }
+                                           }
+                                           discover_hid_and_voice_gatt(
+                                               l,
+          diff --git a/v1/crates/core/src/protocols.rs b/v1/crates/core/src/protocols.rs
+          index f172586..ec4fea7 100644
+          --- a/v1/crates/core/src/protocols.rs
+          +++ b/v1/crates/core/src/protocols.rs
+          @@ -31,8 +31,12 @@ pub const FIBER0D_REPORT_MAP_SHA256: &str =
+           /// which hashes to `034a5f90…` and never matches.
+           pub const FIBER0D_WIDE_REPORT_MAP_SHA256: &str =
+               "11ca1f4c183a4fad56405e8226511b271027c9e8ec161bba2f3d1caf8e0fc797";
+          -pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 3] = [
+          +/// 0416:0300 firmware `XFRD0N_M_R03_1483_56941` (CMCC voice remote, 169-byte Report Map).
+          +pub const FIBER0D_R03_0300_REPORT_MAP_SHA256: &str =
+          +    "92156efd625ebfd2e24d7023e6ddbedab917f216b44f88d9fbd02426ef53f0a4";
+          +pub const FIBER0D_KNOWN_REPORT_MAP_SHA256S: [&str; 4] = [
+               FIBER0D_REPORT_MAP_SHA256,
+          +    FIBER0D_R03_0300_REPORT_MAP_SHA256,
+               // Issue #18 (`XFRSD806_B304_1301_R01_11477`): identical to the verified map except
+               // Consumer Control Report ID 3 Usage/Logical Maximum is 0x029C instead of 0x03FF.
+               "e368292bcebb0f13ee1bbc39087aac3654658e7829390a7fc535d455cdb2acff",
+
+          PATCH_EOF
+          git apply --verbose /tmp/rebond-0416-0300.patch
+          git diff --stat
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build frontend and 10RemoteHub.exe
+        working-directory: v1/apps/desktop
+        shell: bash
+        run: |
+          npm i -g pnpm@9
+          pnpm install --frozen-lockfile
+          pnpm build
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin 10RemoteHub
+
+      - name: Show artifact info
+        shell: bash
+        run: |
+          ls -la v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe
+          sha256sum v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 10RemoteHub-1.1.4-fix0416
+          path: v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe
+          if-no-files-found: error
+          retention-days: 14
