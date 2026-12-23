@@ -17,7 +17,7 @@ jobs:
         run: |
           cat > /tmp/rebond-0416-0300.patch <<'PATCH_EOF'
           diff --git a/v1/crates/ble-hci-direct/src/collector.rs b/v1/crates/ble-hci-direct/src/collector.rs
-          index 569b6cb..09e3a9a 100644
+          index 569b6cb..34f57ef 100644
           --- a/v1/crates/ble-hci-direct/src/collector.rs
           +++ b/v1/crates/ble-hci-direct/src/collector.rs
           @@ -4363,21 +4363,25 @@ fn run_ble_supervisor(
@@ -67,6 +67,19 @@ jobs:
                                            }
                                            discover_hid_and_voice_gatt(
                                                l,
+          @@ -4553,7 +4560,11 @@ fn run_ble_supervisor(
+                                                   on_event(&peer_sid, SourceEvent::Battery(p));
+                                               }
+                                           }
+          -                            } else if l.is_transport_dead() {
+          +                            } else {
+          +                                // 0416:0300: a failed saved-key encryption / re-pair leaves the
+          +                                // dongle deaf to later button presses until it is re-claimed.
+          +                                // Release the dongle so the next attempt reopens it (HCI reset),
+          +                                // which is what made "restart the app then press" work.
+                                           drop(conn_guard);
+                                           link = None;
+                                       }
           diff --git a/v1/crates/core/src/protocols.rs b/v1/crates/core/src/protocols.rs
           index f172586..ec4fea7 100644
           --- a/v1/crates/core/src/protocols.rs
