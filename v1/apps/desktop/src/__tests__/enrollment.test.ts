@@ -68,6 +68,9 @@ describe("access verdicts and boundaries", () => {
     expect(deviceAccess(dev({ needs_takeover: true })).level).toBe("one_click");
     expect(deviceMicLevel(dev({ voice_protocol: "usb-0416-0602" }))).toBe("direct");
     expect(deviceMicLevel(dev({ vendor: 0x0416, product: 0x0300 }))).toBe("dongle");
+    expect(deviceMicLevel(dev({ vendor: 0x0416, product: 0x0301 }))).toBe("dongle");
+    expect(deviceMicLevel(dev({ vendor: 0x2717, product: 0x32b8 }))).toBe("dongle");
+    expect(deviceMicLevel(dev({ vendor: 0x2717, product: 0x32ba }))).toBe("dongle");
     expect(deviceMicLevel(dev())).toBe("none");
   });
 

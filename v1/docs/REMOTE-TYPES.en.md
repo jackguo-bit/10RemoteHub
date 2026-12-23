@@ -46,9 +46,9 @@ Whether a remote's built-in microphone works depends only on whether the app rec
 |---|---|---|
 | Proprietary USB (`usb-0416-0602`) | `0416:0602`, `0416:0601` | USB receiver (macOS Capture Helper / Windows WinUSB Interface 3; `0416:0601`'s BLE mode exposes no notify/audio characteristics) |
 | Standard USB Mic (`usb_audio_mic`) | `1915:1025` and other 2.4G remotes with a built-in UAC mic | Standard OS USB Audio Class microphone exposed directly by the receiver (no virtual mic driver or codec needed; temporarily switches default input while speaking and restores afterwards) |
-| `FIBER0D` (G.722.1) | `0416:0300` | External USB Bluetooth dongle |
+| `FIBER0D` (G.722.1) | `0416:0300`, `0416:0301` | External USB Bluetooth dongle |
 | `ATV Voice` (IMA-ADPCM) | `18D1:9450` | Built-in Bluetooth (macOS needs Bluetooth permission; Windows routes via Key Helper) |
-| HID mSBC | `2717:32B8` | External USB Bluetooth dongle |
+| HID mSBC | `2717:32B8`, `2717:32BA` | External USB Bluetooth dongle |
 | None | `620A:0407`, etc. | Computer microphone |
 
 Virtual microphone delivery: macOS uses the bundled **10RemoteHub Microphone** driver; Windows uses **VB-CABLE** (set your speech input app's microphone to **System Default** or **CABLE Output**).
@@ -65,4 +65,5 @@ All entries marked ✅ have been verified end-to-end on physical hardware (key l
 | `620A:0407` | 2 | ✅ | — | ✅ | No microphone; D-pad duplicate-code issue fixed (`374f592`); verified on Android 16 (Xiaomi 14) on 2026-12-09 across 10 keys and 1.25 s automatic encrypted wakeup reconnect after 16-min deep sleep across BLE RPA rotation |
 | `18D1:9450` | 3 | ✅ | ✅ | ✅ | On Windows, relies on automatic virtual-mic unmute guard; Android non-root Bluetooth pairing verified across 13 keys (including vendor scanCodes). For compatible `0x011B` units, **Hold to Talk** is recommended on desktop, and because its clone firmware only uses directed wakeup advertising without resolving rotated BLE RPAs, sleeping >15 min on non-root Android requires re-pairing in System Bluetooth (app keybindings remain preserved; original `0x0110` or Category 1/2 remotes are recommended for daily Android use). Original `0x0110` / firmware `26.2` verified on macOS on 2026-12-08: 14 ordinary keys learned and remote-mic speech recognized. Its ordinary keys arrive through system HID directly; alpha.60 prevents Lock and other OS actions during learning. Voice uses the existing ATV Voice v1.0 / 16 kHz ADPCM / 160-byte frames without protocol changes. This exact hardware batch has not been retested on Windows or Android |
 | `0416:0300` | 4 | ✅ | ✅ | Unsupported | 27 keys + `FIBER0D` speech-to-text verified on Windows (including firmware `XFRSD806_B304_1301_R01_11477` confirmed on `1.0.0-alpha.61` on 2026-12-08); Android does not support external BLE HCI dongles (Category 4) |
-| `2717:32B8` | 4 | ✅ | ✅ | Unsupported | 11 keys learned on macOS; ATT MTU negotiation over `0A12:0001` dongle fixed in `1.0.0-alpha.53`; Category 4 excluded on Android |
+| `0416:0301` | 4 | Pending | Pending | Unsupported | Community-reported (Issue #34): sibling G.722.1 wide-report family shifted `-0x10` (`0xE8`/`0xEC` auto-streaming, `hid:7:173` voice key); 140 captured packets verified offline; awaiting live release check; Category 4 excluded on Android |
+| `2717:32B8` / `2717:32BA` | 4 | ✅ | ✅ | Unsupported | `2717:32B8`: 11 keys learned on macOS, ATT MTU negotiation over `0A12:0001` fixed in `1.0.0-alpha.53`; older `2717:32BA` requires Report 4 stream enable/disable commands (PR #36, verified on Windows); Category 4 excluded on Android |

@@ -263,6 +263,29 @@ impl HidKeyboardState {
     }
 }
 
+/// Encode key names for the WinUHid loopback line protocol (`SEND` / `TAP`), which uses `,` as
+/// its delimiter. Maps a literal `","` key to its existing `"comma"` alias (already mapped to HID
+/// usage `0x36` by `key_name_to_hid_keyboard`), preserving full compatibility with older running
+/// `10RemoteHubWinUHid` services.
+pub fn encode_wire_keys(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| {
+            let trimmed = k.trim();
+            if trimmed == "," { "comma" } else { trimmed }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Decode a comma-separated key list from a WinUHid loopback `SEND` / `TAP` command.
+pub fn parse_wire_keys(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Split a combo into ordered `(modifiers, main_keys)` for realistic tap timing.
 pub fn split_tap_keys(key_names: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     let mut mods = Vec::new();
@@ -1279,12 +1302,7 @@ mod native {
                 let dir = parts.next().unwrap_or("");
                 let keys_raw = parts.next().unwrap_or("");
                 let down = dir == "down";
-                let keys: Vec<String> = keys_raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                let keys = parse_wire_keys(keys_raw);
                 if keys.is_empty() {
                     Ok(())
                 } else {
@@ -1294,12 +1312,7 @@ mod native {
                     }
                 }
             } else if let Some(rest) = cmd.strip_prefix("TAP ") {
-                let keys: Vec<String> = rest
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
+                let keys = parse_wire_keys(rest);
                 if keys.is_empty() {
                     Ok(())
                 } else {
@@ -1475,7 +1488,7 @@ mod native {
             return None;
         }
         let dir = if down { "down" } else { "up" };
-        let cmd = format!("SEND {dir} {}", keys.join(","));
+        let cmd = format!("SEND {dir} {}", encode_wire_keys(keys));
         send_command_with_retry(&cmd)
     }
 
@@ -1483,7 +1496,7 @@ mod native {
         if keys.is_empty() || keys.iter().any(|k| key_name_to_hid_keyboard(k).is_none()) {
             return None;
         }
-        let cmd = format!("TAP {}", keys.join(","));
+        let cmd = format!("TAP {}", encode_wire_keys(keys));
         send_command_with_retry(&cmd)
     }
 
@@ -1588,5 +1601,37 @@ mod tests {
 原始名称:     other.inf
 ";
         assert_eq!(parse_pnputil_oem_infs_for_winuhid(pnp_zh), vec!["oem42.inf"]);
+    }
+
+    #[test]
+    fn wire_protocol_round_trips_comma_single_combo_and_send_keys() {
+        // Issue #38: literal "," must not be swallowed by the wire "," delimiter.
+        let single_wire = encode_wire_keys(&[",".into()]);
+        assert_eq!(single_wire, "comma");
+        let parsed_single = parse_wire_keys(&single_wire);
+        assert_eq!(parsed_single, vec!["comma"]);
+
+        let mut kb = HidKeyboardState::new();
+        let down_report = kb.apply(&parsed_single, true).unwrap();
+        assert_eq!(down_report, [0, 0, 0x36, 0, 0, 0, 0, 0]);
+        let up_report = kb.apply(&parsed_single, false).unwrap();
+        assert_eq!(up_report, [0; 8]);
+        assert!(kb.is_empty());
+
+        // Combo `Ctrl+,` must keep both modifier and comma key.
+        let combo_wire = encode_wire_keys(&["ctrl".into(), ",".into()]);
+        assert_eq!(combo_wire, "ctrl,comma");
+        let parsed_combo = parse_wire_keys(&combo_wire);
+        assert_eq!(parsed_combo, vec!["ctrl", "comma"]);
+        let (mods, mains) = split_tap_keys(&parsed_combo).unwrap();
+        assert_eq!(mods, vec!["ctrl"]);
+        assert_eq!(mains, vec!["comma"]);
+        let combo_report = kb.apply(&parsed_combo, true).unwrap();
+        assert_eq!(combo_report, [0x01, 0, 0x36, 0, 0, 0, 0, 0]);
+        assert_eq!(kb.apply(&parsed_combo, false).unwrap(), [0; 8]);
+        assert!(kb.is_empty());
+
+        // Leading/trailing whitespace around `,` still encodes cleanly.
+        assert_eq!(encode_wire_keys(&[" , ".into()]), "comma");
     }
 }

@@ -22,7 +22,7 @@ use crate::hci_proto::{
     HCI_OP_LE_CREATE_CONN, HCI_OP_LE_RAND, HCI_OP_LE_SET_SCAN_ENABLE, HCI_OP_LE_SET_SCAN_PARAMS,
     HCI_OP_READ_BD_ADDR, HCI_OP_READ_LOCAL_VERSION, HCI_OP_RESET, HciError, L2CAP_CID_ATT,
     L2CAP_CID_SMP, SmpAction, SmpJustWorksInitiator, SmpPhase, encode_att_write_cmd,
-    encode_fiber0d_cmd_write, encode_hci_command,
+    encode_att_write_req, encode_fiber0d_cmd_write, encode_hci_command,
     encode_conn_update, encode_le_start_encryption, encode_voice_conn_update, hex_to_fixed,
     is_known_external_bt_dongle, is_known_integrated_bt_device, is_usb_bluetooth_hci,
     parse_att_notification, parse_local_version_resp,
@@ -36,11 +36,12 @@ use crate::rtk_firmware::{
 use nusb::transfer::{ControlOut, ControlType, Direction, EndpointType, Recipient, RequestBuffer};
 use remotehub_core::model::RawKeyPacket;
 use remotehub_core::protocols::{
-    AtvVoiceSession, FIBER0D_VOICE_COMMAND_REPORT, FIBER0D_VOICE_FRAME_REPORT,
+    AtvVoiceSession, BleVoiceFingerprint, FIBER0D_E8_VOICE_FRAME_REPORT,
+    FIBER0D_E8_VOICE_KEY_REPORT, FIBER0D_VOICE_COMMAND_REPORT, FIBER0D_VOICE_FRAME_REPORT,
     FIBER0D_VOICE_KEY_REPORT, FIBER0D_VOICE_TAIL_MS, Fiber0dSession, GenericBleSession,
-    BleVoiceFingerprint, HID_MSBC_AUDIO_REPORTS, HID_MSBC_CONN_INTERVAL, HID_MSBC_CONTROL_REPORT,
-    HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair, parse_pnp_id,
-    select_ble_voice_protocol,
+    HID_MSBC_AUDIO_REPORTS, HID_MSBC_CONN_INTERVAL, HID_MSBC_CONTROL_REPORT,
+    HID_MSBC_ENABLE_REPORT, HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair,
+    has_fiber0d_e8_report_structure, parse_pnp_id, select_ble_voice_protocol,
 };
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatus, TransportKind};
 use serde::{Deserialize, Serialize};
@@ -2152,6 +2153,127 @@ impl ActiveBleSession {
     }
 }
 
+/// Bluetooth Core Spec ATT §3.3.2 allows at most one outstanding ATT Request per connection
+/// (Write Commands `0x52` have no response and are sent immediately).
+const ATT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttPendingKind {
+    BatteryRead,
+    HidMsbcWrite { handle: u16 },
+    Fiber0dWrite { handle: u16 },
+}
+
+#[derive(Default)]
+struct AttRequestQueue {
+    pending: Option<(AttPendingKind, Instant)>,
+    queued: std::collections::VecDeque<(AttPendingKind, Vec<u8>)>,
+}
+
+impl AttRequestQueue {
+    #[cfg(test)]
+    fn is_busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn has_battery_pending_or_queued(&self) -> bool {
+        self.pending
+            .is_some_and(|(k, _)| k == AttPendingKind::BatteryRead)
+            || self
+                .queued
+                .iter()
+                .any(|(k, _)| *k == AttPendingKind::BatteryRead)
+    }
+
+    /// Queue an ATT Request PDU; returns `Some((kind, pdu))` immediately if the ATT channel is idle.
+    fn push(&mut self, kind: AttPendingKind, pdu: Vec<u8>, now: Instant) -> Option<(AttPendingKind, Vec<u8>)> {
+        if kind == AttPendingKind::BatteryRead && self.has_battery_pending_or_queued() {
+            return None;
+        }
+        if self.pending.is_none() {
+            self.pending = Some((kind, now));
+            return Some((kind, pdu));
+        }
+        // Coalesce queued writes to the same stream-control handle (latest state wins).
+        if matches!(
+            kind,
+            AttPendingKind::HidMsbcWrite { .. } | AttPendingKind::Fiber0dWrite { .. }
+        ) {
+            if let Some(slot) = self.queued.iter_mut().find(|(k, _)| *k == kind) {
+                slot.1 = pdu;
+                return None;
+            }
+        }
+        if self.queued.len() < 8 {
+            self.queued.push_back((kind, pdu));
+        }
+        None
+    }
+
+    fn on_send_failed(&mut self, kind: AttPendingKind) {
+        if self.pending.is_some_and(|(k, _)| k == kind) {
+            self.pending = None;
+        }
+    }
+
+    fn pop_next(&mut self, now: Instant) -> Option<(AttPendingKind, Vec<u8>)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let (kind, pdu) = self.queued.pop_front()?;
+        self.pending = Some((kind, now));
+        Some((kind, pdu))
+    }
+
+    /// Complete the in-flight ATT Request when `ATT_OP_READ_RSP`, `ATT_OP_WRITE_RSP`, or
+    /// `ATT_OP_ERROR_RSP` arrives, returning which request it matched.
+    fn finish_pending(&mut self) -> Option<AttPendingKind> {
+        self.pending.take().map(|(k, _)| k)
+    }
+
+    /// Expire an unanswered ATT Request after [`ATT_REQUEST_TIMEOUT`].
+    fn expire_if_timed_out(&mut self, now: Instant) -> Option<AttPendingKind> {
+        if let Some((kind, sent_at)) = self.pending {
+            if now.saturating_duration_since(sent_at) >= ATT_REQUEST_TIMEOUT {
+                self.pending = None;
+                return Some(kind);
+            }
+        }
+        None
+    }
+
+    fn enqueue_and_send(
+        &mut self,
+        link: &UsbHciLink,
+        conn_handle: u16,
+        kind: AttPendingKind,
+        pdu: Vec<u8>,
+        now: Instant,
+    ) -> bool {
+        if let Some((k, bytes)) = self.push(kind, pdu, now) {
+            if let Err(e) = link.send_att(conn_handle, &bytes) {
+                self.on_send_failed(k);
+                link.diag.line(&format!("att req {k:?} write failed: {e}"));
+                return false;
+            }
+            return true;
+        }
+        // Enqueued for serialized dispatch once the active ATT Request completes.
+        true
+    }
+
+    fn flush_next(&mut self, link: &UsbHciLink, conn_handle: u16, now: Instant) {
+        while let Some((k, bytes)) = self.pop_next(now) {
+            if let Err(e) = link.send_att(conn_handle, &bytes) {
+                self.on_send_failed(k);
+                link.diag.line(&format!("att queued req {k:?} write failed: {e}"));
+                continue;
+            }
+            break;
+        }
+    }
+}
+
 struct ActiveBleConn {
     handle: u16,
     address: String,
@@ -2162,13 +2284,17 @@ struct ActiveBleConn {
     session: ActiveBleSession,
     smp: SmpJustWorksInitiator,
     fiber0d_tail_deadline: Option<Instant>,
+    /// HID mSBC stream-command report 4 (value handle + characteristic properties).
+    hid_msbc_cmd_handle: Option<u16>,
+    hid_msbc_cmd_props: Option<u8>,
     /// Battery Level value handle: its notifications are battery readings, not reports.
     battery_handle: Option<u16>,
     /// No usable level at connect: read again at this time (a Read Request answered in the
     /// session loop, so no key or voice notification is swallowed by a blocking exchange).
     battery_reread_at: Option<Instant>,
     battery_reads: u8,
-    battery_read_pending: bool,
+    /// Single-in-flight ATT Request queue (Battery Read + HID mSBC / FIBER0D Write Requests).
+    att_queue: AttRequestQueue,
     trace: NotifyTrace,
 }
 
@@ -2421,6 +2547,8 @@ fn scan_gatt_layout(
     let mut report_handles = HashMap::new();
     let mut cmd_handle = None;
     let mut cmd_props = None;
+    let mut hid_msbc_cmd_handle = None;
+    let mut hid_msbc_cmd_props = None;
     let mut hid_cccds: Vec<(u16, u8)> = Vec::new();
     let mut notifying_non_input: Vec<(u16, u8, Vec<u16>)> = Vec::new();
     let hid_chars = discover_chars(hid_start, hid_end, smp, &mut new_bond)?;
@@ -2485,6 +2613,16 @@ fn scan_gatt_layout(
                     if report_id == FIBER0D_VOICE_COMMAND_REPORT {
                         cmd_handle = Some(val_h);
                         cmd_props = Some(props);
+                    }
+                    // HID mSBC stream command report (4): older Xiaomi remotes (`2717:32BA`) expose
+                    // it as a writable feature/output report (Write Request 0x08 or Write Without
+                    // Response 0x04). Keep the first writable handle.
+                    if report_id == HID_MSBC_ENABLE_REPORT
+                        && (props & 0x0C) != 0
+                        && hid_msbc_cmd_handle.is_none()
+                    {
+                        hid_msbc_cmd_handle = Some(val_h);
+                        hid_msbc_cmd_props = Some(props);
                     }
                 }
             }
@@ -2686,6 +2824,8 @@ fn scan_gatt_layout(
         notifying_non_input,
         cmd_handle,
         cmd_props,
+        hid_msbc_cmd_handle,
+        hid_msbc_cmd_props,
         firmware,
         pnp_raw,
         atv_handles,
@@ -2850,13 +2990,17 @@ fn subscribe_gatt_layout(
     };
 
     let atv_voice_ready = atv_handles.is_some() && atv_rx_ok && atv_ctl_ok;
-    let fiber0d_voice_ready = cmd_handle.is_some()
+    let fiber0d_voice_ready = (cmd_handle.is_some()
         && subscribed_report_ids.contains(&FIBER0D_VOICE_KEY_REPORT)
-        && subscribed_report_ids.contains(&FIBER0D_VOICE_FRAME_REPORT);
+        && subscribed_report_ids.contains(&FIBER0D_VOICE_FRAME_REPORT))
+        || (has_fiber0d_e8_report_structure(&report_map)
+            && subscribed_report_ids.contains(&FIBER0D_E8_VOICE_KEY_REPORT)
+            && subscribed_report_ids.contains(&FIBER0D_E8_VOICE_FRAME_REPORT));
     diag.line(&format!(
-        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} battery={battery:?}",
+        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} hid_msbc_cmd={:?} battery={battery:?}",
         report_handles.len(),
         hex_prefix(&pnp_raw, pnp_raw.len()),
+        layout.hid_msbc_cmd_handle,
     ));
 
     Ok(DiscoveredGatt {
@@ -3458,10 +3602,12 @@ fn run_ble_supervisor(
                         session,
                         smp,
                         fiber0d_tail_deadline: None,
+                        hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
+                        hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                         battery_handle: gatt.layout.battery_handle,
                         battery_reread_at: battery_reread_at(gatt.battery, gatt.layout.battery_handle),
                         battery_reads: 0,
-                        battery_read_pending: false,
+                        att_queue: AttRequestQueue::default(),
                         trace: NotifyTrace::new(l.diag.clone()),
                     });
                     on_event(
@@ -3527,6 +3673,8 @@ fn run_ble_supervisor(
                     use_remote_mic = enabled;
                     if let (Some(l), Some(conn)) = (link.as_ref(), active_conn.as_mut()) {
                         let peer_sid = ble_peer_source_id(&conn.address);
+                        let hid_cmd = conn.hid_msbc_cmd_handle;
+                        let hid_props = conn.hid_msbc_cmd_props;
                         match &mut conn.session {
                             ActiveBleSession::Fiber0d {
                                 session,
@@ -3535,9 +3683,20 @@ fn run_ble_supervisor(
                             } => {
                                 let ev = session.set_use_remote_mic(enabled);
                                 if let Some(h) = *cmd_handle {
+                                    let now = Instant::now();
                                     for c in &ev.commands {
-                                        let (pdu, _) = encode_fiber0d_cmd_write(h, *cmd_props, c);
-                                        let _ = l.send_att(conn.handle, &pdu);
+                                        let (pdu, is_req) = encode_fiber0d_cmd_write(h, *cmd_props, c);
+                                        if is_req {
+                                            conn.att_queue.enqueue_and_send(
+                                                l,
+                                                conn.handle,
+                                                AttPendingKind::Fiber0dWrite { handle: h },
+                                                pdu,
+                                                now,
+                                            );
+                                        } else {
+                                            let _ = l.send_att(conn.handle, &pdu);
+                                        }
                                     }
                                 }
                                 if !enabled {
@@ -3559,6 +3718,14 @@ fn run_ble_supervisor(
                             }
                             ActiveBleSession::HidMsbc(session) => {
                                 let ev = session.set_use_remote_mic(enabled);
+                                send_hid_msbc_commands(
+                                    l,
+                                    conn.handle,
+                                    hid_cmd,
+                                    hid_props,
+                                    &ev.commands,
+                                    &mut conn.att_queue,
+                                );
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
                             ActiveBleSession::Generic(_) => {}
@@ -3614,6 +3781,8 @@ fn run_ble_supervisor(
                 CollectorCmd::SetVoice(active) => {
                     if let (Some(l), Some(conn)) = (link.as_ref(), active_conn.as_mut()) {
                         let peer_sid = ble_peer_source_id(&conn.address);
+                        let hid_cmd = conn.hid_msbc_cmd_handle;
+                        let hid_props = conn.hid_msbc_cmd_props;
                         match &mut conn.session {
                             ActiveBleSession::Fiber0d {
                                 session,
@@ -3625,7 +3794,8 @@ fn run_ble_supervisor(
                                     pkt[0] = 0x82;
                                     pkt[1] = 0x03;
                                     pkt[2] = 1;
-                                    session.feed(FIBER0D_VOICE_KEY_REPORT, &pkt)
+                                    let key_rid = session.voice_key_report();
+                                    session.feed(key_rid, &pkt)
                                 } else {
                                     let mut stop_ev = session.stop_voice();
                                     let fin_ev = session.finish_voice();
@@ -3636,9 +3806,20 @@ fn run_ble_supervisor(
                                     stop_ev
                                 };
                                 if let Some(h) = *cmd_handle {
+                                    let now = Instant::now();
                                     for c in &ev.commands {
-                                        let (pdu, _) = encode_fiber0d_cmd_write(h, *cmd_props, c);
-                                        let _ = l.send_att(conn.handle, &pdu);
+                                        let (pdu, is_req) = encode_fiber0d_cmd_write(h, *cmd_props, c);
+                                        if is_req {
+                                            conn.att_queue.enqueue_and_send(
+                                                l,
+                                                conn.handle,
+                                                AttPendingKind::Fiber0dWrite { handle: h },
+                                                pdu,
+                                                now,
+                                            );
+                                        } else {
+                                            let _ = l.send_att(conn.handle, &pdu);
+                                        }
                                     }
                                 }
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
@@ -3659,11 +3840,20 @@ fn run_ble_supervisor(
                                 }
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
-                            // The host cannot open this remote's microphone; it can only end the
-                            // utterance (time limit / app stop).
+                            // The remote reports its own voice-key start on report 5; this host
+                            // request also enables (or ends) the microphone for remotes that
+                            // wait for the report 4 stream command.
                             ActiveBleSession::HidMsbc(session) => {
-                                if !active {
-                                    let ev = session.finish_voice();
+                                let ev = session.set_host_active(active);
+                                send_hid_msbc_commands(
+                                    l,
+                                    conn.handle,
+                                    hid_cmd,
+                                    hid_props,
+                                    &ev.commands,
+                                    &mut conn.att_queue,
+                                );
+                                if !ev.is_empty() {
                                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                                 }
                             }
@@ -3679,18 +3869,45 @@ fn run_ble_supervisor(
         let mut peer_disconnected = false;
         if let (Some(l), Some(conn)) = (link.as_ref(), active_conn.as_mut()) {
             let peer_sid = ble_peer_source_id(&conn.address);
-            conn.trace.flush_stale(Instant::now());
+            let now = Instant::now();
+            conn.trace.flush_stale(now);
+            if let Some(timed_out) = conn.att_queue.expire_if_timed_out(now) {
+                l.diag.line(&format!("att req timeout: {timed_out:?}"));
+                if timed_out == AttPendingKind::BatteryRead && conn.battery_reads < BATTERY_REREADS {
+                    conn.battery_reread_at = Some(now + BATTERY_REREAD_DELAY);
+                }
+                conn.att_queue.flush_next(l, conn.handle, now);
+            }
             if let (Some(at), Some(h)) = (conn.battery_reread_at, conn.battery_handle) {
-                if Instant::now() >= at && !conn.battery_read_pending {
+                if now >= at && !conn.att_queue.has_battery_pending_or_queued() {
                     conn.battery_reread_at = None;
                     conn.battery_reads += 1;
-                    conn.battery_read_pending =
-                        l.send_att(conn.handle, &[ATT_OP_READ_REQ, (h & 0xFF) as u8, (h >> 8) as u8]).is_ok();
+                    let pdu = vec![ATT_OP_READ_REQ, (h & 0xFF) as u8, (h >> 8) as u8];
+                    if !conn.att_queue.enqueue_and_send(
+                        l,
+                        conn.handle,
+                        AttPendingKind::BatteryRead,
+                        pdu,
+                        now,
+                    ) && conn.battery_reads < BATTERY_REREADS
+                    {
+                        conn.battery_reread_at = Some(now + BATTERY_REREAD_DELAY);
+                    }
                 }
             }
+            let hid_cmd = conn.hid_msbc_cmd_handle;
+            let hid_props = conn.hid_msbc_cmd_props;
             if let ActiveBleSession::HidMsbc(session) = &mut conn.session {
                 let ev = session.tick(session_ms());
                 if !ev.is_empty() {
+                    send_hid_msbc_commands(
+                        l,
+                        conn.handle,
+                        hid_cmd,
+                        hid_props,
+                        &ev.commands,
+                        &mut conn.att_queue,
+                    );
                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                 }
             }
@@ -3802,23 +4019,83 @@ fn run_ble_supervisor(
                             }
                         } else if h == conn.handle
                             && cid == L2CAP_CID_ATT
-                            && conn.battery_read_pending
-                            && matches!(acl.get(8), Some(&ATT_OP_READ_RSP) | Some(&ATT_OP_ERROR_RSP))
+                            && matches!(
+                                acl.get(8),
+                                Some(&ATT_OP_READ_RSP)
+                                    | Some(&ATT_OP_WRITE_RSP)
+                                    | Some(&ATT_OP_ERROR_RSP)
+                            )
                         {
-                            // The answer to the battery re-read sent above.
-                            conn.battery_read_pending = false;
-                            let level = (acl[8] == ATT_OP_READ_RSP)
-                                .then(|| acl.get(9).copied())
-                                .flatten()
-                                .filter(|&p| (1..=100).contains(&p));
-                            l.diag.line(&format!("battery re-read {}: {level:?}", conn.battery_reads));
-                            match level {
-                                Some(p) => on_event(&peer_sid, SourceEvent::Battery(p)),
-                                None if conn.battery_reads < BATTERY_REREADS => {
-                                    conn.battery_reread_at = Some(Instant::now() + BATTERY_REREAD_DELAY);
+                            let now = Instant::now();
+                            let op = acl[8];
+                            let matched = conn.att_queue.finish_pending();
+                            match matched {
+                                Some(AttPendingKind::BatteryRead) => {
+                                    let level = (op == ATT_OP_READ_RSP)
+                                        .then(|| acl.get(9).copied())
+                                        .flatten()
+                                        .filter(|&p| (1..=100).contains(&p));
+                                    l.diag.line(&format!(
+                                        "battery re-read {}: {level:?}",
+                                        conn.battery_reads
+                                    ));
+                                    match level {
+                                        Some(p) => on_event(&peer_sid, SourceEvent::Battery(p)),
+                                        None if conn.battery_reads < BATTERY_REREADS => {
+                                            conn.battery_reread_at =
+                                                Some(now + BATTERY_REREAD_DELAY);
+                                        }
+                                        None => {}
+                                    }
                                 }
-                                None => {}
+                                Some(AttPendingKind::HidMsbcWrite { handle }) => match op {
+                                    ATT_OP_WRITE_RSP => {
+                                        l.diag.line(&format!(
+                                            "hid-msbc write rsp ok h=0x{handle:04X}"
+                                        ));
+                                    }
+                                    ATT_OP_ERROR_RSP if acl.len() >= 13 => {
+                                        let req_op = acl[9];
+                                        let err_h = u16::from_le_bytes([acl[10], acl[11]]);
+                                        let err_code = acl[12];
+                                        l.diag.line(&format!(
+                                            "hid-msbc att err req=0x{req_op:02X} h=0x{err_h:04X} err=0x{err_code:02X}"
+                                        ));
+                                    }
+                                    _ => {
+                                        l.diag.line(&format!(
+                                            "hid-msbc unexpected att op=0x{op:02X} h=0x{handle:04X}"
+                                        ));
+                                    }
+                                },
+                                Some(AttPendingKind::Fiber0dWrite { handle }) => match op {
+                                    ATT_OP_WRITE_RSP => {
+                                        l.diag.line(&format!(
+                                            "fiber0d write rsp ok h=0x{handle:04X}"
+                                        ));
+                                    }
+                                    ATT_OP_ERROR_RSP if acl.len() >= 13 => {
+                                        let req_op = acl[9];
+                                        let err_h = u16::from_le_bytes([acl[10], acl[11]]);
+                                        let err_code = acl[12];
+                                        l.diag.line(&format!(
+                                            "fiber0d att err req=0x{req_op:02X} h=0x{err_h:04X} err=0x{err_code:02X}"
+                                        ));
+                                    }
+                                    _ => {}
+                                },
+                                None => {
+                                    if op == ATT_OP_ERROR_RSP && acl.len() >= 13 {
+                                        let req_op = acl[9];
+                                        let err_h = u16::from_le_bytes([acl[10], acl[11]]);
+                                        let err_code = acl[12];
+                                        l.diag.line(&format!(
+                                            "unsolicited att err req=0x{req_op:02X} h=0x{err_h:04X} err=0x{err_code:02X}"
+                                        ));
+                                    }
+                                }
                             }
+                            conn.att_queue.flush_next(l, conn.handle, now);
                         } else if h == conn.handle && cid == L2CAP_CID_ATT {
                             if let Ok((val_h, payload)) = parse_att_notification(&acl[8..]) {
                                 conn.trace.record(
@@ -3832,6 +4109,8 @@ fn run_ble_supervisor(
                                         on_event(&peer_sid, SourceEvent::Battery(p));
                                     }
                                 } else {
+                                    let hid_cmd = conn.hid_msbc_cmd_handle;
+                                    let hid_props = conn.hid_msbc_cmd_props;
                                     match &mut conn.session {
                                         ActiveBleSession::Fiber0d {
                                             session,
@@ -3841,6 +4120,7 @@ fn run_ble_supervisor(
                                             if let Some(&rid) = conn.report_handles.get(&val_h) {
                                                 let ev = session.feed(rid, payload);
                                                 if let Some(ch_h) = *cmd_handle {
+                                                    let now = Instant::now();
                                                     for c in &ev.commands {
                                                         let (pdu, is_req) =
                                                             encode_fiber0d_cmd_write(ch_h, *cmd_props, c);
@@ -3851,7 +4131,19 @@ fn run_ble_supervisor(
                                                             cmd_props.map(|p| format!("0x{p:02X}")),
                                                             hex_prefix(payload, 3)
                                                         ));
-                                                        let _ = l.send_att(conn.handle, &pdu);
+                                                        if is_req {
+                                                            conn.att_queue.enqueue_and_send(
+                                                                l,
+                                                                conn.handle,
+                                                                AttPendingKind::Fiber0dWrite {
+                                                                    handle: ch_h,
+                                                                },
+                                                                pdu,
+                                                                now,
+                                                            );
+                                                        } else {
+                                                            let _ = l.send_att(conn.handle, &pdu);
+                                                        }
                                                     }
                                                 }
                                                 if session.ending && conn.fiber0d_tail_deadline.is_none() {
@@ -3910,6 +4202,14 @@ fn run_ble_supervisor(
                                         ActiveBleSession::HidMsbc(session) => {
                                             if let Some(&rid) = conn.report_handles.get(&val_h) {
                                                 let ev = session.feed(rid, payload, session_ms());
+                                                send_hid_msbc_commands(
+                                                    l,
+                                                    conn.handle,
+                                                    hid_cmd,
+                                                    hid_props,
+                                                    &ev.commands,
+                                                    &mut conn.att_queue,
+                                                );
                                                 // Audio reports never carry keys: skip raw capture.
                                                 let raw = (!HID_MSBC_AUDIO_REPORTS.contains(&rid))
                                                     .then_some((rid, payload));
@@ -3932,21 +4232,6 @@ fn run_ble_supervisor(
                                             }
                                         }
                                     }
-                                }
-                            } else if matches!(conn.session, ActiveBleSession::Fiber0d { .. }) {
-                                match acl.get(8).copied() {
-                                    Some(ATT_OP_WRITE_RSP) => {
-                                        l.diag.line("fiber0d write rsp ok");
-                                    }
-                                    Some(ATT_OP_ERROR_RSP) if acl.len() >= 13 => {
-                                        let req_op = acl[9];
-                                        let err_h = u16::from_le_bytes([acl[10], acl[11]]);
-                                        let err_code = acl[12];
-                                        l.diag.line(&format!(
-                                            "fiber0d att err req=0x{req_op:02X} h=0x{err_h:04X} err=0x{err_code:02X}"
-                                        ));
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
@@ -4233,10 +4518,12 @@ fn run_ble_supervisor(
                                         session: sess,
                                         smp,
                                         fiber0d_tail_deadline: None,
+                                        hid_msbc_cmd_handle: gatt.layout.hid_msbc_cmd_handle,
+                                        hid_msbc_cmd_props: gatt.layout.hid_msbc_cmd_props,
                                         battery_handle: gatt.layout.battery_handle,
                                         battery_reread_at: battery_reread_at(gatt.battery, gatt.layout.battery_handle),
                                         battery_reads: 0,
-                                        battery_read_pending: false,
+                                        att_queue: AttRequestQueue::default(),
                                         trace: NotifyTrace::new(l.diag.clone()),
                                     });
                                     on_event(
@@ -4314,6 +4601,45 @@ pub fn parse_le_adv_reports(evt: &[u8]) -> Vec<(String, &'static str, &[u8], i8)
         pos = rssi_idx + 1;
     }
     out
+}
+
+/// Send the stream commands a HID mSBC session produced (report 4 enable / disable) to the remote.
+/// Keeps Write Without Response (`0x04`/`0x0C`) immediate and serializes Write Requests (`0x08`
+/// only, e.g. `2717:32BA` feature report) on the ATT channel per Bluetooth Core Spec ATT §3.3.2.
+fn send_hid_msbc_commands(
+    link: &UsbHciLink,
+    conn_handle: u16,
+    handle: Option<u16>,
+    props: Option<u8>,
+    commands: &[Vec<u8>],
+    att_queue: &mut AttRequestQueue,
+) {
+    let Some(h) = handle else { return };
+    let write_without_rsp = props.is_some_and(|p| (p & 0x04) != 0);
+    let now = Instant::now();
+    for c in commands {
+        link.diag.line(&format!(
+            "hid-msbc stream cmd -> h=0x{h:04X} {} {}",
+            if write_without_rsp { "cmd" } else { "req" },
+            hex_prefix(c, c.len())
+        ));
+        if write_without_rsp {
+            let pdu = encode_att_write_cmd(h, c);
+            if let Err(e) = link.send_att(conn_handle, &pdu) {
+                link.diag
+                    .line(&format!("hid-msbc stream command write failed: {e}"));
+            }
+        } else {
+            let pdu = encode_att_write_req(h, c);
+            att_queue.enqueue_and_send(
+                link,
+                conn_handle,
+                AttPendingKind::HidMsbcWrite { handle: h },
+                pdu,
+                now,
+            );
+        }
+    }
 }
 
 fn emit_ble_events(
@@ -4575,5 +4901,46 @@ mod dis_text_tests {
         assert_eq!(dis_text(b"FIBER0D_U_R01_592_34516\0\0\0"), "FIBER0D_U_R01_592_34516");
         assert_eq!(dis_text(b"BLE5.0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"), "BLE5.0");
         assert_eq!(dis_text(b" 1.2 "), "1.2");
+    }
+
+    #[test]
+    fn att_request_queue_serializes_requests_and_coalesces_stream_writes() {
+        use super::{ATT_REQUEST_TIMEOUT, AttPendingKind, AttRequestQueue};
+        use std::time::{Duration, Instant};
+
+        let mut q = AttRequestQueue::default();
+        let t0 = Instant::now();
+        let h = 0x002A;
+
+        // First ATT Request dispatches immediately.
+        let first = q.push(AttPendingKind::BatteryRead, vec![0x0A, 0x10, 0x00], t0);
+        assert_eq!(first, Some((AttPendingKind::BatteryRead, vec![0x0A, 0x10, 0x00])));
+        assert!(q.is_busy());
+
+        // While BatteryRead is in flight, HID mSBC Write Request queues rather than overlapping.
+        assert_eq!(
+            q.push(AttPendingKind::HidMsbcWrite { handle: h }, vec![0x12, 1], t0),
+            None
+        );
+        // A newer Write Request to the same stream handle coalesces in place (latest state wins).
+        assert_eq!(
+            q.push(AttPendingKind::HidMsbcWrite { handle: h }, vec![0x12, 0], t0),
+            None
+        );
+
+        // Battery response settles BatteryRead and unlocks the queued Write Request.
+        assert_eq!(q.finish_pending(), Some(AttPendingKind::BatteryRead));
+        assert_eq!(
+            q.pop_next(t0 + Duration::from_millis(20)),
+            Some((AttPendingKind::HidMsbcWrite { handle: h }, vec![0x12, 0]))
+        );
+
+        // An unanswered ATT Request expires after ATT_REQUEST_TIMEOUT so the channel never wedges.
+        assert_eq!(q.expire_if_timed_out(t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            q.expire_if_timed_out(t0 + ATT_REQUEST_TIMEOUT + Duration::from_millis(50)),
+            Some(AttPendingKind::HidMsbcWrite { handle: h })
+        );
+        assert!(!q.is_busy());
     }
 }

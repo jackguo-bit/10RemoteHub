@@ -1,6 +1,6 @@
 # 10RemoteHub AI Setup & Troubleshooting Guide (for AI assistants)
 
-> **This guide matches 10RemoteHub v1.1.3 (released 2026-12-17)** and is generated with every release. The latest copy is always at:
+> **This guide matches 10RemoteHub v1.1.4 (released 2026-12-23)** and is generated with every release. The latest copy is always at:
 > - https://raw.githubusercontent.com/yizhixiaoheigou/10RemoteHub/main/AI-GUIDE.en.md
 > - If GitHub is unreachable: https://gh-proxy.com/https://raw.githubusercontent.com/yizhixiaoheigou/10RemoteHub/main/AI-GUIDE.en.md
 >
@@ -8,17 +8,17 @@
 
 ## Check the Version First
 
-- Already installed: ask the user for the version shown in the app's **General Settings**. If it is older than v1.1.3, update first (desktop: **Check for Updates**; Android: **Settings → About & Updates**).
-- Not installed yet: download v1.1.3 below.
+- Already installed: ask the user for the version shown in the app's **General Settings**. If it is older than v1.1.4, update first (desktop: **Check for Updates**; Android: **Settings → About & Updates**).
+- Not installed yet: download v1.1.4 below.
 
 ## Downloads
 
 | Device | Official link | Mirror |
 |---|---|---|
-| Mac (Apple Silicon) | [10RemoteHub-1.1.3-macos-arm64-Setup.pkg](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-macos-arm64-Setup.pkg) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-macos-arm64-Setup.pkg) |
-| Mac (Intel) | [10RemoteHub-1.1.3-macos-x64-Setup.pkg](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-macos-x64-Setup.pkg) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-macos-x64-Setup.pkg) |
-| Windows 10 / 11 (64-bit) | [10RemoteHub-1.1.3-win-x64-Setup.exe](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-win-x64-Setup.exe) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-win-x64-Setup.exe) |
-| Android 8.0+ (ARM64) | [10RemoteHub-1.1.3-android-arm64.apk](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-android-arm64.apk) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.3/10RemoteHub-1.1.3-android-arm64.apk) |
+| Mac (Apple Silicon) | [10RemoteHub-1.1.4-macos-arm64-Setup.pkg](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-macos-arm64-Setup.pkg) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-macos-arm64-Setup.pkg) |
+| Mac (Intel) | [10RemoteHub-1.1.4-macos-x64-Setup.pkg](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-macos-x64-Setup.pkg) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-macos-x64-Setup.pkg) |
+| Windows 10 / 11 (64-bit) | [10RemoteHub-1.1.4-win-x64-Setup.exe](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-win-x64-Setup.exe) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-win-x64-Setup.exe) |
+| Android 8.0+ (ARM64) | [10RemoteHub-1.1.4-android-arm64.apk](https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-android-arm64.apk) | [mirror](https://gh-proxy.com/https://github.com/yizhixiaoheigou/10RemoteHub/releases/download/v1.1.4/10RemoteHub-1.1.4-android-arm64.apk) |
 
 - macOS 12+ required. Packages are self-signed: if blocked, use **System Settings → Privacy & Security → Open Anyway**.
 - Windows installers are unsigned: on SmartScreen click **More info → Run anyway**.
@@ -27,7 +27,7 @@
 
 ## Setup, Pairing & Troubleshooting (full guide)
 
-The v1.1.3 AI collaboration guide follows verbatim.
+The v1.1.4 AI collaboration guide follows verbatim.
 
 ### 10RemoteHub AI Collaboration & Troubleshooting Guide (v1.0)
 
@@ -78,7 +78,7 @@ Users obtain diagnostics from **General Settings → Copy Diagnostics for AI**. 
 
 ### 4. First, Classify the Remote
 
-If the user's **Copy Help Request for AI** already contains `Remote Category: Category N` (or `遥控器类型：第 N 类`), use it directly. Otherwise ask the questions below **one at a time**. See [docs/REMOTE-TYPES.en.md](https://github.com/yizhixiaoheigou/10RemoteHub/blob/v1.1.3/v1/docs/REMOTE-TYPES.en.md) for the full test matrix.
+If the user's **Copy Help Request for AI** already contains `Remote Category: Category N` (or `遥控器类型：第 N 类`), use it directly. Otherwise ask the questions below **one at a time**. See [docs/REMOTE-TYPES.en.md](https://github.com/yizhixiaoheigou/10RemoteHub/blob/v1.1.4/v1/docs/REMOTE-TYPES.en.md) for the full test matrix.
 
 1. **Does the remote come with a small USB 2.4G receiver plugged into the PC?** Yes → **Category 1: 2.4G Receiver Remote** (e.g., `0416:0602` carrier set-top box remote; `0416:0601` / `XFDA200_A` is also supported, binds WinUSB on `MI_03` (voice) + `MI_04` (keys) on Windows like `0416:0602` — after upgrading from 1.1.x take the receiver over once more — and requires the 2.4G receiver for voice because its BLE side has no notify/audio channel).
 2. **Can it pair in system Bluetooth?** Cannot pair, OR pairs but the device picker reports the OS rejected its HID service (Windows Device Manager Code 10) → **Category 4: USB Bluetooth Dongle Direct Remote** (e.g., `0416:0300` carrier BLE remote, `2717:32B8` Xiaomi Universal Remote — `2717:32B8` pairs for keys, but needs direct dongle mode for full remote-mic audio).

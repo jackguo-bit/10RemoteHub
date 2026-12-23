@@ -267,6 +267,127 @@ fn usb_0416_batch_xfda400_streams_without_handshake_acks() {
 }
 
 #[test]
+fn usb_0416_0602_hold_double_stop_handshake_kick_and_stopping_restart() {
+    let mut s = Usb0416VoiceSession::new();
+    let audio_pkt = {
+        let mut p = vec![0u8; 64];
+        p[0..6].copy_from_slice(&[0x01, 0x81, 0x01, 0x00, 0x00, 0x00]);
+        p[46..50].copy_from_slice(&1u32.to_le_bytes());
+        p
+    };
+
+    // 1. After 80 ms in HandshakeStep1 with no implicit audio, kick `01 01 01 00` once.
+    assert_eq!(s.request_start(1_000).commands.len(), 2);
+    assert_eq!(s.phase(), Usb0416Phase::HandshakeStep1);
+    assert!(s.tick(1_050).commands.is_empty());
+    let kick = s.tick(1_080);
+    assert_eq!(kick.commands, vec![pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00])]);
+    assert!(s.tick(1_130).commands.is_empty());
+    // First audio packet opens stream without sending a duplicate `01 01 01 00`.
+    let open = s.feed_report(&audio_pkt, 1_140);
+    assert_eq!(open.voice, Some(true));
+    assert!(open.commands.is_empty());
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+
+    // 2. Release sends 1st stop frame immediately, 2nd stop frame at 120 ms, returns Idle at 400 ms.
+    let stop1 = s.request_stop(2_000);
+    assert_eq!(stop1.voice, Some(false));
+    assert_eq!(stop1.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    assert!(s.tick(2_080).commands.is_empty());
+    let stop2 = s.tick(2_120);
+    assert_eq!(stop2.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    assert!(s.tick(2_250).commands.is_empty());
+    let _ = s.tick(2_400);
+    assert_eq!(s.phase(), Usb0416Phase::Idle);
+
+    // 3. During Stopping (< 400 ms), a raw `01 82 03` press ACKs safely without bypassing the
+    // engine's bounce filter; once the host approves and calls `request_start`, it reopens
+    // immediately from Stopping instead of dropping incoming audio.
+    let _ = s.request_start(3_000);
+    let _ = s.feed_report(&audio_pkt, 3_030);
+    let _ = s.request_stop(3_500);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    let bounce_or_press = s.feed_report(&[0x01, 0x82, 0x03, 0, 0, 0, 0x01, 0x00, 0x78], 3_540);
+    assert_eq!(bounce_or_press.receiver_voice_key, Some(true));
+    assert_eq!(
+        bounce_or_press.commands,
+        vec![pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00])]
+    );
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+
+    let accepted = s.request_start(3_650);
+    assert_eq!(accepted.commands.len(), 2);
+    assert_eq!(s.phase(), Usb0416Phase::HandshakeStep1);
+    let reopened = s.feed_report(&audio_pkt, 3_690);
+    assert_eq!(reopened.voice, Some(true));
+    assert_eq!(s.phase(), Usb0416Phase::Streaming);
+
+    // 4. `01 86 00` stop on `Pid0602` keeps Stopping open long enough for the 120 ms 2nd stop frame.
+    let stop_86 = s.feed_report(&[0x01, 0x86, 0x00], 4_000);
+    assert_eq!(stop_86.voice, Some(false));
+    assert_eq!(stop_86.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    assert!(s.tick(4_100).commands.is_empty());
+    assert_eq!(s.phase(), Usb0416Phase::Stopping);
+    let stop_86_second = s.tick(4_120);
+    assert_eq!(stop_86_second.commands, vec![Usb0416VoiceSession::stop_frame()]);
+    let _ = s.tick(4_400);
+    assert_eq!(s.phase(), Usb0416Phase::Idle);
+
+    // 5. Delayed Step-1 ACK (`01 08 01 00`) after the 80 ms kick must NOT emit a duplicate
+    // `01 01 01 00`, and a direct Step-2 ACK (`01 01 01 00`) after the 80 ms kick opens the stream.
+    let mut s2 = Usb0416VoiceSession::new();
+    let _ = s2.request_start(1_000);
+    let kick2 = s2.tick(1_080);
+    assert_eq!(kick2.commands, vec![pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00])]);
+    let late_step1 = s2.feed_report(&[0x01, 0x08, 0x01, 0x00], 1_100);
+    assert!(late_step1.commands.is_empty());
+    assert_eq!(s2.phase(), Usb0416Phase::HandshakeStep2);
+    let step2 = s2.feed_report(&[0x01, 0x01, 0x01, 0x00], 1_120);
+    assert_eq!(step2.voice, Some(true));
+    assert_eq!(s2.phase(), Usb0416Phase::Streaming);
+
+    let mut s3 = Usb0416VoiceSession::new();
+    let _ = s3.request_start(1_000);
+    assert_eq!(s3.tick(1_080).commands.len(), 1);
+    let direct_step2 = s3.feed_report(&[0x01, 0x01, 0x01, 0x00], 1_110);
+    assert_eq!(direct_step2.voice, Some(true));
+    assert_eq!(s3.phase(), Usb0416Phase::Streaming);
+}
+
+#[test]
+fn hid_msbc_pending_host_request_times_out_and_resets_without_report5() {
+    use remotehub_core::protocols::{
+        HID_MSBC_NO_AUDIO_TIMEOUT_MS, HidMsbcSession, hid_msbc_stream_command,
+    };
+
+    // Minimal valid Keyboard HID Report Map with Report ID 1.
+    let map: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x75, 0x08, 0x95, 0x08, 0x81, 0x00, 0xC0,
+    ];
+    let mut sess = HidMsbcSession::new(map, true).unwrap();
+
+    // Host requests Report 4 enable, but Report 5 `01` never arrives.
+    let start = sess.set_host_active(true);
+    assert_eq!(start.commands, vec![hid_msbc_stream_command(true)]);
+    assert!(!sess.active);
+
+    // First tick arms the pending deadline; before timeout, nothing fires.
+    assert!(sess.tick(1_000).is_empty());
+    assert!(sess.tick(1_000 + HID_MSBC_NO_AUDIO_TIMEOUT_MS).is_empty());
+
+    // Past timeout: sends Report 4 disable and clears latched `mic_requested` so retry works!
+    let timed_out = sess.tick(1_001 + HID_MSBC_NO_AUDIO_TIMEOUT_MS);
+    assert_eq!(timed_out.commands, vec![hid_msbc_stream_command(false)]);
+    assert_eq!(timed_out.voice, None);
+
+    // Retry must send Report 4 enable again.
+    let retry = sess.set_host_active(true);
+    assert_eq!(retry.commands, vec![hid_msbc_stream_command(true)]);
+}
+
+#[test]
 fn usb_0416_0601_xfrb303_voice_session_full_lifecycle() {
     use remotehub_core::protocols::{
         RECEIVER_0416_0601, Usb0416Variant, is_usb_0416_receiver,
@@ -2189,6 +2310,56 @@ fn hid_msbc_session_decodes_voice_bit_exact_and_hides_voice_key() {
     // Ordinary keys still decode.
     let ev = s.feed(1, &[0, 0, 0x52, 0, 0, 0, 0, 0], 0);
     assert_eq!(ev.keys, vec![("hid:7:82".to_string(), true)]);
+}
+
+#[test]
+fn hid_msbc_sends_report4_stream_enable_and_disable_commands() {
+    use remotehub_core::protocols::{HidMsbcSession, hid_msbc_stream_command};
+    let enable = hid_msbc_stream_command(true);
+    assert_eq!(enable.len(), 20);
+    assert_eq!(enable[3], 0x80);
+    assert_eq!(enable[4], 1);
+    assert_eq!(hid_msbc_stream_command(false)[4], 0);
+
+    // Older Xiaomi remotes (`2717:32BA`) power the mic only between these commands.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    let mut start = [0u8; 20];
+    start[0] = 1;
+    let ev = s.feed(5, &start, 0);
+    assert_eq!(ev.voice, Some(true));
+    assert_eq!(ev.commands, vec![enable.clone()]);
+    // A repeated start while already streaming does not resend the enable command.
+    assert!(s.feed(5, &start, 10).commands.is_empty());
+    // Releasing the voice key sends the disable command once.
+    let stop = [0u8; 20];
+    let ev = s.feed(5, &stop, 20);
+    assert_eq!(ev.commands, vec![hid_msbc_stream_command(false)]);
+    assert!(s.feed(5, &stop, 30).commands.is_empty());
+
+    // A host stop (time limit / mic off) disables a still-enabled microphone.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    s.feed(5, &start, 0);
+    let ev = s.set_host_active(false);
+    assert_eq!(ev.voice, Some(false));
+    assert_eq!(ev.commands, vec![hid_msbc_stream_command(false)]);
+    assert!(s.finish_voice().commands.is_empty());
+
+    // The host can enable before the remote reports its key; report 5 then does not resend.
+    let mut s = HidMsbcSession::new(&msbc_remote_report_map(), true).unwrap();
+    assert_eq!(s.set_host_active(true).commands, vec![enable]);
+    let ev = s.feed(5, &start, 0);
+    assert_eq!(ev.voice, Some(true));
+    assert!(ev.commands.is_empty());
+
+    // Disconnect clears `mic_requested` without emitting a command onto a dead link.
+    let ev = s.disconnect();
+    assert_eq!(ev.voice, Some(false));
+    assert!(ev.commands.is_empty());
+
+    // With the remote microphone off no command is ever produced.
+    let mut pc = HidMsbcSession::new(&msbc_remote_report_map(), false).unwrap();
+    assert!(pc.set_host_active(true).commands.is_empty());
+    assert!(pc.feed(5, &start, 0).commands.is_empty());
 }
 
 #[test]

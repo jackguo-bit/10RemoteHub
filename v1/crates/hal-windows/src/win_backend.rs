@@ -2522,6 +2522,23 @@ impl PlatformBackend for WinPlatformBackend {
         win_pick_path_dialog(kind)
     }
 
+    fn save_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+        default_name: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        crate::file_dialog::win_save_json_file_dialog(title, default_dir, default_name)
+    }
+
+    fn open_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        crate::file_dialog::win_open_json_file_dialog(title, default_dir)
+    }
+
     fn run_app_menu(&self, application: &str, path: &[String]) -> Result<(), String> {
         win_run_app_menu(application, path)
     }

@@ -144,6 +144,113 @@ impl PlatformBackend for LinuxPlatformBackend {
         "linux"
     }
 
+    fn save_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+        default_name: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let initial = match default_dir {
+            Some(dir) if dir.is_dir() => dir.join(default_name),
+            _ => std::path::PathBuf::from(default_name),
+        };
+        let title_arg = format!("--title={title}");
+        let filename_arg = format!("--filename={}", initial.to_string_lossy());
+        if let Some(zenity) = which("zenity") {
+            let out = Command::new(zenity)
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    &title_arg,
+                    &filename_arg,
+                    "--file-filter=JSON (*.json) | *.json",
+                ])
+                .output()
+                .map_err(|e| format!("无法打开保存文件对话框（zenity）：{e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let picked = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            return Ok((!picked.is_empty()).then(|| std::path::PathBuf::from(picked)));
+        }
+        if let Some(kdialog) = which("kdialog") {
+            let out = Command::new(kdialog)
+                .args([
+                    "--title",
+                    title,
+                    "--getsavefilename",
+                    &initial.to_string_lossy(),
+                    "*.json|JSON (*.json)",
+                ])
+                .output()
+                .map_err(|e| format!("无法打开保存文件对话框（kdialog）：{e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let picked = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            return Ok((!picked.is_empty()).then(|| std::path::PathBuf::from(picked)));
+        }
+        Err("当前 Linux 环境未安装 zenity 或 kdialog，无法打开保存文件对话框。".to_string())
+    }
+
+    fn open_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let initial = default_dir
+            .filter(|d| d.is_dir())
+            .map(|d| format!("{}/", d.to_string_lossy()))
+            .unwrap_or_default();
+        let title_arg = format!("--title={title}");
+        if let Some(zenity) = which("zenity") {
+            let mut cmd = Command::new(zenity);
+            cmd.args([
+                "--file-selection",
+                &title_arg,
+                "--file-filter=JSON (*.json) | *.json",
+            ]);
+            if !initial.is_empty() {
+                cmd.arg(format!("--filename={initial}"));
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("无法打开文件选择对话框（zenity）：{e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let picked = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            return Ok((!picked.is_empty()).then(|| std::path::PathBuf::from(picked)));
+        }
+        if let Some(kdialog) = which("kdialog") {
+            let out = Command::new(kdialog)
+                .args([
+                    "--title",
+                    title,
+                    "--getopenfilename",
+                    if initial.is_empty() { "." } else { &initial },
+                    "*.json|JSON (*.json)",
+                ])
+                .output()
+                .map_err(|e| format!("无法打开文件选择对话框（kdialog）：{e}"))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let picked = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            return Ok((!picked.is_empty()).then(|| std::path::PathBuf::from(picked)));
+        }
+        Err("当前 Linux 环境未安装 zenity 或 kdialog，无法打开文件选择对话框。".to_string())
+    }
+
     fn send_keys(&self, keys: &[String], down: bool) -> Result<(), String> {
         match self.uinput.send_keys_checked(keys, down) {
             Ok(()) => Ok(()),

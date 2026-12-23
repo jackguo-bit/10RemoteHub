@@ -4,6 +4,7 @@
 pub mod audio_bridge;
 pub mod ble_voice;
 pub mod btle_log;
+pub mod file_dialog;
 pub mod helper_ipc;
 pub mod hidutil;
 pub mod iohid_reader;
@@ -11,6 +12,7 @@ pub mod mac_ax;
 pub mod mac_backend;
 pub mod mac_chat_focus;
 pub mod mac_keys;
+pub mod native_hud;
 pub mod shortcuts;
 
 pub use audio_bridge::{FEED_DEVICE_NAME, MIC_DEVICE_NAME, MIC_DEVICE_UID, MacAudioBridge};
@@ -25,7 +27,7 @@ pub use btle_log::{
 pub use helper_ipc::{
     DEFAULT_AUDIO_PLUGIN_PATH, HELPER_INSTALL_DIR, HELPER_LAUNCHD_PLIST, HELPER_PROTOCOL_VERSION,
     HELPER_SOCKET_PATH, HelperEvent, HelperRequest, MacHelperCollector, MacHelperVoiceHandle,
-    mac_helper_installed, virtual_mic_plugin_installed,
+    mac_helper_installed, reload_coreaudio_via_helper, virtual_mic_plugin_installed,
 };
 pub use hidutil::{
     HID_NO_EVENT, HidUtilError, SuppressionGuard, apply_hidutil_suppression, build_matching_filter,
@@ -38,6 +40,9 @@ pub use mac_backend::MacPlatformBackend;
 pub use mac_keys::{
     cg_send_media, mac_frontmost_bundle_id, mac_modifier_flag, mac_symbolic_hotkey_id, mac_vk_code,
 };
+#[cfg(target_os = "macos")]
+pub use native_hud::MacNativeHud;
+pub use native_hud::macos_is_dark_mode;
 pub use shortcuts::{ShortcutError, launch_mac_shortcut, validate_shortcut_name};
 
 #[cfg(test)]

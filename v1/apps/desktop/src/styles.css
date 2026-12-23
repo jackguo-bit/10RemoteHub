@@ -487,6 +487,13 @@ code {
   white-space: nowrap;
 }
 
+.rh-feedback-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
 /* =========================================================================
  * Canonical Primitives: Tactile Buttons, Selects, Horizontal Switch, Sliding Segment
  * ========================================================================= */
@@ -1975,7 +1982,7 @@ code {
   bottom: 18px;
   transform: translateX(-50%);
   z-index: 75;
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(640px, calc(100vw - 32px));
   padding: 8px 14px;
   border-radius: 10px;
   border: 1px solid var(--line-strong);
@@ -1983,6 +1990,9 @@ code {
   color: var(--ink);
   font-size: 12.5px;
   line-height: 1.45;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
   animation: rh-fade-in 150ms var(--ease-out);
 }

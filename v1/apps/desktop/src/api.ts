@@ -832,6 +832,54 @@ export async function testAction(action: ActionData): Promise<void> {
   }
 }
 
+export interface ExportedBackupResult {
+  path: string;
+  directory: string;
+  file_name: string;
+}
+
+export interface PickedBackupFile {
+  path: string;
+  file_name: string;
+  content: string;
+}
+
+export async function exportBackupWithDialog(params: {
+  kind: "library" | "remote" | "profile";
+  remoteId?: string;
+  profileId?: string;
+  defaultFilename: string;
+  dialogTitle: string;
+}): Promise<ExportedBackupResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return tauriInvoke<ExportedBackupResult | null>("export_backup_with_dialog", {
+    kind: params.kind,
+    remoteId: params.remoteId ?? null,
+    profileId: params.profileId ?? null,
+    defaultFilename: params.defaultFilename,
+    dialogTitle: params.dialogTitle,
+  });
+}
+
+export async function pickBackupFileForImport(
+  dialogTitle: string
+): Promise<PickedBackupFile | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return tauriInvoke<PickedBackupFile | null>("pick_backup_file_for_import", {
+    dialogTitle,
+  });
+}
+
+export async function revealFileInFolder(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("reveal_file_in_folder", { path });
+  }
+}
+
 export async function exportRemoteBackupJson(remoteId?: string): Promise<string> {
   const isSingle = remoteId !== undefined;
   if (isTauriRuntime()) {

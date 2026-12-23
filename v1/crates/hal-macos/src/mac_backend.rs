@@ -632,6 +632,23 @@ end try"#
         }
     }
 
+    fn save_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+        default_name: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        crate::file_dialog::mac_save_json_file_dialog(title, default_dir, default_name)
+    }
+
+    fn open_json_file_dialog(
+        &self,
+        title: &str,
+        default_dir: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        crate::file_dialog::mac_open_json_file_dialog(title, default_dir)
+    }
+
     fn run_app_menu(&self, application: &str, path: &[String]) -> Result<(), String> {
         mac_run_app_menu(application, path)
     }
@@ -737,6 +754,60 @@ end try"#
 
     fn is_audio_device_ready(&self, output_device: Option<&str>) -> Result<(), String> {
         self.audio.is_device_ready(output_device)
+    }
+
+    fn install_virtual_mic(&self) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::helper_ipc::virtual_mic_plugin_installed(None) {
+                return Err(
+                    "未找到虚拟麦克风驱动文件，请重新运行 10RemoteHub 安装包完成安装。".to_string(),
+                );
+            }
+            if self.audio.is_virtual_mic_ready() {
+                return Ok("虚拟麦克风已就绪，无需重新加载。".to_string());
+            }
+
+            if crate::helper_ipc::reload_coreaudio_via_helper().is_err() {
+                let out = Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        "do shell script \"/usr/bin/killall coreaudiod\" with administrator privileges",
+                    ])
+                    .output()
+                    .map_err(|e| format!("无法调用系统授权重启音频服务：{e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                        return Err("已取消重新加载虚拟麦克风。".to_string());
+                    }
+                    let detail = stderr.trim();
+                    return Err(if detail.is_empty() {
+                        "重启系统音频服务失败，请尝试重新运行 10RemoteHub 安装包。".to_string()
+                    } else {
+                        format!("重启系统音频服务失败：{detail}")
+                    });
+                }
+            }
+
+            // Wait for coreaudiod to restart and register `10RemoteHub Microphone`.
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if self.audio.is_virtual_mic_ready() {
+                    return Ok(
+                        "已重新加载虚拟麦克风驱动，10RemoteHub Microphone 已就绪。".to_string(),
+                    );
+                }
+            }
+            Err(
+                "已重启系统音频服务，但仍未检测到 10RemoteHub Microphone，请尝试重新运行 10RemoteHub 安装包或重启电脑。"
+                    .to_string(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("当前系统安装包已内置虚拟麦克风，无需单独安装。".to_string())
+        }
     }
 
     fn autostart_enabled(&self) -> bool {

@@ -153,7 +153,7 @@ function Assert-NoDynamicVcRuntimeImports {
     Write-Host ("==> Verified static VC runtime (0 dynamic VCRUNTIME/MSVCP imports, {0} system DLL imports): {1}" -f $imports.Count, (Split-Path -Leaf $ExePath))
 }
 
-$PkgVersion = "1.1.3"
+$PkgVersion = "1.1.4"
 $VbCableUrl = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
 $VbCableExpectedSha256 = "b950e39f01af1d04ea623c8f6d8eb9b6ea5c477c637295fabf20631c85116bfb"
 

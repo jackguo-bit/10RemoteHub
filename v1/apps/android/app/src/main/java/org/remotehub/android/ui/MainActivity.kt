@@ -472,7 +472,9 @@ class MainActivity : ComponentActivity() {
                     onAddAppLayer = { pkg, label, copyFromLayerId, overwrite ->
                         session.addAppLayer(pkg, label, copyFromLayerId, overwrite)
                     },
-                    onDeleteAppLayer = { session.deleteAppLayer(it) },
+                    onDeleteAppLayer = { layerId, expectedRemoteId ->
+                        session.deleteAppLayer(layerId, expectedRemoteId)
+                    },
                     onToggleAppLayerPassthrough = { id, passthrough ->
                         session.setAppLayerPassthrough(id, passthrough)
                     },
@@ -729,7 +731,7 @@ private fun RemoteHubApp(
     onRemoveBinding: (AndroidKeyBinding) -> Unit,
     onSetEditingLayer: (String?) -> Unit,
     onAddAppLayer: (String, String, String?, Boolean) -> Unit,
-    onDeleteAppLayer: (String) -> Unit,
+    onDeleteAppLayer: (String, String?) -> Unit,
     onToggleAppLayerPassthrough: (String, Boolean) -> Unit,
     onUpsertLayerOverride: (String, String, AndroidActionSpec?, AndroidActionSpec?, AndroidActionSpec?) -> Unit,
     onToggleRemapping: (Boolean) -> Unit,
@@ -783,6 +785,7 @@ private fun RemoteHubApp(
     var addLayerCopySourceId by remember { mutableStateOf<String?>(null) }
     var addLayerDedicatedCopyMode by remember { mutableStateOf(false) }
     var pendingOverwriteTarget by remember { mutableStateOf<Pair<InstalledAppInfo, String>?>(null) }
+    var pendingDeleteLayer by remember { mutableStateOf<Pair<String, AndroidAppLayer>?>(null) }
 
     var pulseActive by remember { mutableStateOf(false) }
     LaunchedEffect(state.lastTriggeredAtMs) {
@@ -888,7 +891,11 @@ private fun RemoteHubApp(
                     addLayerDedicatedCopyMode = true
                     showAddAppLayerPicker = true
                 },
-                onDeleteAppLayer = onDeleteAppLayer,
+                onDeleteAppLayer = { layerId ->
+                    pendingDeleteLayer = state.activeRemote?.let { remote ->
+                        remote.appLayers.firstOrNull { it.id == layerId }?.let { remote.id to it }
+                    }
+                },
                 onToggleAppLayerPassthrough = onToggleAppLayerPassthrough,
                 onSetPhotoLearningMode = onSetPhotoLearningMode,
                 onSelectPhotoSpot = onSelectPhotoSpot,
@@ -1269,6 +1276,48 @@ private fun RemoteHubApp(
                 }
             },
         )
+    }
+
+    pendingDeleteLayer?.let { (targetRemoteId, targetLayer) ->
+        if (state.activeRemote?.id != targetRemoteId ||
+            state.activeRemote?.appLayers?.none { it.id == targetLayer.id } == true
+        ) {
+            pendingDeleteLayer = null
+        } else {
+            val detail = when {
+                targetLayer.passthrough -> "（当前已设为暂停改键）"
+                targetLayer.overrides.isNotEmpty() -> "（含 ${targetLayer.overrides.size} 个定制按键）"
+                else -> ""
+            }
+            AlertDialog(
+                onDismissRequest = { pendingDeleteLayer = null },
+                containerColor = RhTokens.Canvas,
+                title = { Text("删除应用专属层？", fontWeight = FontWeight.Bold, color = RhTokens.InkPrimary) },
+                text = {
+                    Text(
+                        "确定删除「${targetLayer.appName}」的应用专属层$detail 吗？全局默认按键不受影响，此操作无法撤销。",
+                        fontSize = 14.sp,
+                        color = RhTokens.InkSecondary,
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingDeleteLayer = null
+                            onDeleteAppLayer(targetLayer.id, targetRemoteId)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = RhTokens.Danger),
+                    ) {
+                        Text("确认删除", color = Color.White)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteLayer = null }) {
+                        Text("取消", color = RhTokens.InkSecondary)
+                    }
+                },
+            )
+        }
     }
 
     if (showNoPhotoLearnSheet) {
@@ -2178,6 +2227,7 @@ private fun MappingStageTab(
                         onRemove = if (state.editingLayerId == layer.id) ({ onDeleteAppLayer(layer.id) }) else null,
                     )
                 }
+                Spacer(modifier = Modifier.width(4.dp))
                 state.editingLayer?.let { curLayer ->
                     Surface(
                         shape = CircleShape,

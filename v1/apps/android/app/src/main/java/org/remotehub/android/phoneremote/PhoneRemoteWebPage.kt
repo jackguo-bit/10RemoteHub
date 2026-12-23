@@ -1738,12 +1738,22 @@ async function addAppLayer() {
 async function deleteLayer(layerId) {
   const cur = currentRemote();
   if (!cur) return;
+  const target = (cur.appLayers || []).find(l => l.id === layerId);
+  const name = target ? (target.appName || target.packageName || '该应用') : '该应用';
+  const count = target && target.overrides ? Object.keys(target.overrides).length : 0;
+  const detail = target && target.passthrough
+    ? '（当前已设为暂停改键）'
+    : (count > 0 ? ('（含 ' + count + ' 个定制键）') : '');
+  if (!window.confirm('确定删除「' + name + '」的应用专属层' + detail + '吗？全局默认按键不受影响，此操作无法撤销。')) {
+    return;
+  }
   try {
     await apiFetch('/api/layers/delete', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ remoteId: cur.id, layerId })
     });
     await connectAll();
+    showMsg('已删除应用专属层「' + name + '」。', false);
   } catch (e) { showMsg(e.message, true); }
 }
 

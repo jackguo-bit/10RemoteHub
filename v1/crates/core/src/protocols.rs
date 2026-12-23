@@ -42,8 +42,16 @@ pub const FIBER0D_VOICE_COMMAND_REPORT: u8 = 0xFB;
 pub const FIBER0D_VOICE_KEY_REPORT: u8 = 0xF8;
 pub const FIBER0D_VOICE_STATUS_REPORT: u8 = 0xF9;
 pub const FIBER0D_VOICE_FRAME_REPORT: u8 = 0xFC;
+/// Issue #34 (`0416:0301`): sibling FIBER0D wide-report family shifted by `-0x10`
+/// (`0xE8` voice key, `0xE9` status, `0xEC` G.722.1 audio frames, `0xED` vendor input,
+/// `hid:7:173` (`0xAD`) keyboard voice key); streams automatically on key press without a host command.
+pub const FIBER0D_E8_VOICE_KEY_REPORT: u8 = 0xE8;
+pub const FIBER0D_E8_VOICE_STATUS_REPORT: u8 = 0xE9;
+pub const FIBER0D_E8_VOICE_FRAME_REPORT: u8 = 0xEC;
+pub const FIBER0D_E8_VOICE_EXTRA_REPORT: u8 = 0xED;
 pub const FIBER0D_VOICE_KEY_USAGE: &str = "hid:7:234";
 pub const FIBER0D_ALT_VOICE_KEY_USAGE: &str = "hid:7:62";
+pub const FIBER0D_E8_VOICE_KEY_USAGE: &str = "hid:7:173";
 pub const FIBER0D_VOICE_TAIL_MS: u64 = 80;
 pub const BLE_FALLBACK_VENDOR: u16 = 0xF1BE;
 
@@ -309,10 +317,31 @@ pub fn has_fiber0d_wide_report_structure(report_map: &[u8]) -> bool {
             .all(|id| hid.input_report_bits(*id).is_some_and(|bits| bits > 20 * 8))
 }
 
-/// Match verified and structurally compatible `0416:0300` FIBER0D firmware variants:
+/// Issue #34 (`0416:0301`): 170-byte Report Map declaring Keyboard (1, 6), Consumer Control (12, 1),
+/// and four 255-byte vendor input reports shifted `-0x10` from standard FIBER0D (`0xE8`, `0xE9`,
+/// `0xEC`, `0xED`). Actual over-the-air notifications are 20 bytes carrying identical `82 03 01/00`
+/// markers on `0xE8` and 3x20-byte G.722.1 frames on `0xEC`.
+pub fn has_fiber0d_e8_report_structure(report_map: &[u8]) -> bool {
+    let Ok(hid) = HidReports::parse(report_map) else {
+        return false;
+    };
+    const E8_WIDE_REPORTS: [u8; 4] = [
+        FIBER0D_E8_VOICE_KEY_REPORT,
+        FIBER0D_E8_VOICE_STATUS_REPORT,
+        FIBER0D_E8_VOICE_FRAME_REPORT,
+        FIBER0D_E8_VOICE_EXTRA_REPORT,
+    ];
+    hid.has_ids
+        && hid.collections.contains(&(1, 6))
+        && hid.collections.contains(&(12, 1))
+        && E8_WIDE_REPORTS
+            .iter()
+            .all(|id| hid.input_report_bits(*id).is_some_and(|bits| bits > 20 * 8))
+}
+
+/// Match verified and structurally compatible `0416:0300` / `0416:0301` FIBER0D firmware variants:
 /// requires a real Software Revision String (0x2A28, not generic `"BLE5.0"`) plus either
-/// a known verified Report Map hash or the exact FIBER0D vendor voice report layout
-/// (`0xF8` 20B + `0xFC` 20B + `0xF9` 1B alongside Keyboard/Consumer collections).
+/// a known verified Report Map hash or a recognized FIBER0D vendor voice report layout.
 pub fn is_verified_fiber0d(firmware: &str, report_map: &[u8]) -> bool {
     if !is_fiber0d_software_revision(firmware) {
         return false;
@@ -321,6 +350,7 @@ pub fn is_verified_fiber0d(firmware: &str, report_map: &[u8]) -> bool {
     FIBER0D_KNOWN_REPORT_MAP_SHA256S.contains(&hash.as_str())
         || has_fiber0d_report_structure(report_map)
         || has_fiber0d_wide_report_structure(report_map)
+        || has_fiber0d_e8_report_structure(report_map)
 }
 
 /// Pad a USB `0416:0602` vendor command prefix to a 64-byte interrupt OUT frame.
@@ -378,6 +408,8 @@ pub struct Usb0416VoiceSession {
     stop_sent_ms: u64,
     stop_deadline_ms: u64,
     alternate_stop_sent: bool,
+    handshake_start_ms: u64,
+    handshake_kick_sent: bool,
     implicit_stream: bool,
     last_seq: Option<u32>,
     pub gaps: u32,
@@ -412,6 +444,8 @@ impl Usb0416VoiceSession {
             stop_sent_ms: 0,
             stop_deadline_ms: 0,
             alternate_stop_sent: false,
+            handshake_start_ms: 0,
+            handshake_kick_sent: false,
             implicit_stream: false,
             last_seq: None,
             gaps: 0,
@@ -511,10 +545,15 @@ impl Usb0416VoiceSession {
         self.decoder.reset();
     }
 
-    /// Host-initiated start (e.g. voice key pressed on another interface).
+    /// Host-initiated start (e.g. voice key pressed on another interface, or accepted by the
+    /// engine's mode-aware bounce filter).
     pub fn request_start(&mut self, now_ms: u64) -> ReportEvents {
         let mut ev = ReportEvents::default();
-        if self.phase == Usb0416Phase::Idle {
+        // For `0416:0602`, allow an accepted host start to reopen immediately during the 400 ms
+        // `Stopping` drain window so rapid Hold re-presses do not drop incoming audio.
+        if self.phase == Usb0416Phase::Idle
+            || (self.variant == Usb0416Variant::Pid0602 && self.phase == Usb0416Phase::Stopping)
+        {
             match self.variant {
                 Usb0416Variant::Pid0601 => {
                     ev.commands.push(pad_usb_0416_frame(&[0x01, 0x82, 0x01, 0x00]));
@@ -527,6 +566,8 @@ impl Usb0416VoiceSession {
                     self.phase = Usb0416Phase::HandshakeStep1;
                 }
             }
+            self.handshake_start_ms = now_ms;
+            self.handshake_kick_sent = false;
             self.implicit_stream = false;
             self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
         }
@@ -579,7 +620,7 @@ impl Usb0416VoiceSession {
             if data.len() >= min_audio_len
                 && matches!(self.phase, Usb0416Phase::HandshakeStep1 | Usb0416Phase::HandshakeStep2)
             {
-                if self.phase == Usb0416Phase::HandshakeStep1 {
+                if self.phase == Usb0416Phase::HandshakeStep1 && !self.handshake_kick_sent {
                     ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
                 }
                 self.open_stream(now_ms, self.variant == Usb0416Variant::Pid0602);
@@ -699,6 +740,8 @@ impl Usb0416VoiceSession {
                         self.phase = Usb0416Phase::HandshakeStep1;
                     }
                 }
+                self.handshake_start_ms = now_ms;
+                self.handshake_kick_sent = false;
                 self.implicit_stream = false;
                 self.deadline_ms = now_ms.saturating_add(USB_0416_HANDSHAKE_TIMEOUT_MS);
                 return ev;
@@ -725,7 +768,14 @@ impl Usb0416VoiceSession {
                 self.phase = Usb0416Phase::Stopping;
                 self.alternate_stop_sent = false;
                 self.stop_sent_ms = now_ms;
-                self.stop_deadline_ms = now_ms.saturating_add(100);
+                // Keep `Pid0602` in `Stopping` long enough (400 ms, matching `request_stop`) for
+                // the 120 ms second stop frame to fire so the receiver resets cleanly.
+                let drain_ms = if self.variant == Usb0416Variant::Pid0602 {
+                    400
+                } else {
+                    100
+                };
+                self.stop_deadline_ms = now_ms.saturating_add(drain_ms);
                 ev.voice = Some(false);
             } else {
                 self.phase = Usb0416Phase::Idle;
@@ -739,15 +789,20 @@ impl Usb0416VoiceSession {
             && data[..4] == [0x01, 0x08, 0x01, 0x00]
             && self.phase == Usb0416Phase::HandshakeStep1
         {
-            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
+            if !self.handshake_kick_sent {
+                self.handshake_kick_sent = true;
+                ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
+            }
             self.phase = Usb0416Phase::HandshakeStep2;
             return ev;
         }
 
-        // Handshake step 2 ACK (`01 01 01 00`) -> stream open
+        // Handshake step 2 ACK (`01 01 01 00`) -> stream open (also accepted directly from
+        // `HandshakeStep1` after the 80 ms proactive kick already sent `01 01 01 00`).
         if data.len() >= 4
             && data[..4] == [0x01, 0x01, 0x01, 0x00]
-            && self.phase == Usb0416Phase::HandshakeStep2
+            && (self.phase == Usb0416Phase::HandshakeStep2
+                || (self.phase == Usb0416Phase::HandshakeStep1 && self.handshake_kick_sent))
         {
             self.open_stream(now_ms, false);
             ev.voice = Some(true);
@@ -773,12 +828,33 @@ impl Usb0416VoiceSession {
         }
 
         if self.phase == Usb0416Phase::Stopping {
+            // `0416:0602` (`XFDA400_B`) in Hold mode stops audio immediately on release without
+            // trailing packets; sending a 2nd `01 01 00 00` stop frame at 120 ms resets the
+            // receiver cleanly so the next Hold press does not stall in `HandshakeStep1` (PR #39).
+            if self.variant == Usb0416Variant::Pid0602
+                && !self.alternate_stop_sent
+                && now_ms.saturating_sub(self.stop_sent_ms) >= 120
+            {
+                self.alternate_stop_sent = true;
+                ev.commands.push(Self::stop_frame());
+            }
             if now_ms >= self.stop_deadline_ms {
                 self.phase = Usb0416Phase::Idle;
                 self.implicit_stream = false;
                 self.next_idle_sync_ms = now_ms.saturating_add(self.idle_sync_interval_ms());
             }
             return ev;
+        }
+
+        // If `0416:0602` stays in `HandshakeStep1` for 80 ms without implicit audio or ACK,
+        // proactively kick `01 01 01 00` once without advancing phase early (PR #39).
+        if self.variant == Usb0416Variant::Pid0602
+            && self.phase == Usb0416Phase::HandshakeStep1
+            && !self.handshake_kick_sent
+            && now_ms.saturating_sub(self.handshake_start_ms) >= 80
+        {
+            self.handshake_kick_sent = true;
+            ev.commands.push(pad_usb_0416_frame(&[0x01, 0x01, 0x01, 0x00]));
         }
 
         if self.phase == Usb0416Phase::Streaming {
@@ -939,23 +1015,29 @@ impl Fiber0dFragments {
     }
 }
 
-/// Verified BLE `FIBER0D` report translator (keys + G.722.1 voice).
+/// Verified BLE `FIBER0D` report translator (keys + G.722.1 voice), covering both `0416:0300`
+/// (`0xF8`/`0xFC`/`0xFB`) and `0416:0301` (`0xE8`/`0xEC` auto-streaming) families.
 pub struct Fiber0dSession {
     hid: HidReports,
     use_remote_mic: bool,
     decoder: Option<G7221Decoder>,
     fragments: Fiber0dFragments,
-    /// Preserved across per-take `fragments` resets: true for the Issue #20 wide-map batch
-    /// (`CMZDB30_B304_1601_R01_11588`) whose 3rd fragment tail carries an independent counter and
-    /// whose keyboard report sends `hid:7:62` for the voice key.
+    /// Preserved across per-take `fragments` resets: true for wide-map batches (Issue #20 `0xF8/0xFC`
+    /// and Issue #34 `0xE8/0xEC`) whose 3rd fragment tail carries an independent counter + zero pad.
     lenient_tail: bool,
+    /// Report ID carrying `82 03 01` / `82 03 00` voice-key notifications (`0xF8` or `0xE8`).
+    voice_key_report: u8,
+    /// Report ID carrying 3x20-byte G.722.1 audio notifications (`0xFC` or `0xEC`).
+    voice_frame_report: u8,
+    /// True for `0416:0301` (`0xE8/0xEC`) which starts/stops streaming automatically on voice-key
+    /// press/release without a host command and does not enforce a ~20.8 s firmware stream cap.
+    auto_streams: bool,
     pub active: bool,
     pub ending: bool,
     pub toggle_mode: bool,
-    /// The voice key (`0xEA`, or `0x3E` on the Issue #20 batch) is down in the remote's keyboard
-    /// report. The firmware caps one stream at ~20.8 s: it reports the key released on its voice
-    /// channel (`82 03 00`) and stops sending audio ~0.7 s later while the key is still down here.
-    /// A held take then reopens the microphone and ends only when the key really comes up.
+    /// The voice key (`0xEA`, `0x3E`, or `0xAD`) is down in the remote's keyboard report. On
+    /// command-driven `0416:0300` batches the firmware caps one stream at ~20.8 s: it reports
+    /// `82 03 00` while the key is still down, and a held take reopens until real release.
     voice_key_held: bool,
 }
 
@@ -969,7 +1051,9 @@ impl Fiber0dSession {
             return Err(ProtocolError::UnverifiedFiber0d);
         }
         let hid = HidReports::parse(report_map)?;
-        let lenient_tail = sha256_hex(report_map) == FIBER0D_WIDE_REPORT_MAP_SHA256
+        let shifted_e8 = has_fiber0d_e8_report_structure(report_map);
+        let lenient_tail = shifted_e8
+            || sha256_hex(report_map) == FIBER0D_WIDE_REPORT_MAP_SHA256
             || has_fiber0d_wide_report_structure(report_map);
         Ok(Self {
             hid,
@@ -977,6 +1061,17 @@ impl Fiber0dSession {
             decoder: use_remote_mic.then(G7221Decoder::new),
             fragments: Fiber0dFragments::new(lenient_tail),
             lenient_tail,
+            voice_key_report: if shifted_e8 {
+                FIBER0D_E8_VOICE_KEY_REPORT
+            } else {
+                FIBER0D_VOICE_KEY_REPORT
+            },
+            voice_frame_report: if shifted_e8 {
+                FIBER0D_E8_VOICE_FRAME_REPORT
+            } else {
+                FIBER0D_VOICE_FRAME_REPORT
+            },
+            auto_streams: shifted_e8,
             active: false,
             ending: false,
             toggle_mode: false,
@@ -984,9 +1079,21 @@ impl Fiber0dSession {
         })
     }
 
+    pub fn voice_key_report(&self) -> u8 {
+        self.voice_key_report
+    }
+
+    pub fn voice_frame_report(&self) -> u8 {
+        self.voice_frame_report
+    }
+
     fn is_voice_key_usage(&self, code: &str) -> bool {
-        code == FIBER0D_VOICE_KEY_USAGE
-            || (self.lenient_tail && code == FIBER0D_ALT_VOICE_KEY_USAGE)
+        if self.voice_key_report == FIBER0D_E8_VOICE_KEY_REPORT {
+            code == FIBER0D_E8_VOICE_KEY_USAGE
+        } else {
+            code == FIBER0D_VOICE_KEY_USAGE
+                || (self.lenient_tail && code == FIBER0D_ALT_VOICE_KEY_USAGE)
+        }
     }
 
     pub fn set_toggle_mode(&mut self, toggle: bool) {
@@ -1018,7 +1125,7 @@ impl Fiber0dSession {
         } else {
             let was_streaming = self.active || self.ending;
             let mut ev = self.finish_voice();
-            if was_streaming {
+            if was_streaming && !self.auto_streams {
                 // Explicitly send remote mic-off command (0x00) just like normal voice stop
                 // so the remote firmware stops transmitting audio frames when switched to PC mic.
                 ev.commands.push(vec![0x00]);
@@ -1029,7 +1136,11 @@ impl Fiber0dSession {
     }
 
     pub fn voice_key(report: u8, data: &[u8]) -> Option<bool> {
-        if report == FIBER0D_VOICE_KEY_REPORT
+        Self::voice_key_for_report(FIBER0D_VOICE_KEY_REPORT, report, data)
+    }
+
+    fn voice_key_for_report(expected_report: u8, report: u8, data: &[u8]) -> Option<bool> {
+        if report == expected_report
             && data.len() == 20
             && data[0] == 0x82
             && data[1] == 0x03
@@ -1042,15 +1153,15 @@ impl Fiber0dSession {
     }
 
     pub fn feed(&mut self, report: u8, data: &[u8]) -> ReportEvents {
-        if report == FIBER0D_VOICE_KEY_REPORT {
+        if report == self.voice_key_report {
             if self.decoder.is_none() {
                 return ReportEvents::default();
             }
-            let Some(down) = Self::voice_key(report, data) else {
+            let Some(down) = Self::voice_key_for_report(self.voice_key_report, report, data) else {
                 return ReportEvents::default();
             };
             let mut restarted = false;
-            if self.toggle_mode {
+            if self.toggle_mode && !self.auto_streams {
                 if !down {
                     // Toggle mode: releasing the voice key keeps the stream active so PCM continues flowing!
                     return ReportEvents::default();
@@ -1069,7 +1180,7 @@ impl Fiber0dSession {
                 }
             } else {
                 if !down {
-                    if self.voice_key_held && self.active && !self.ending {
+                    if !self.auto_streams && self.voice_key_held && self.active && !self.ending {
                         // The firmware's stream cap, not a release: keep the take and ask for a
                         // new stream (off, then on); it ends when the keyboard report lets go of
                         // the voice key. The new stream starts its own fragment sequence.
@@ -1101,12 +1212,16 @@ impl Fiber0dSession {
             return ReportEvents {
                 voice: Some(true),
                 voice_restarted: restarted,
-                commands: vec![vec![0x01]],
+                commands: if self.auto_streams {
+                    Vec::new()
+                } else {
+                    vec![vec![0x01]]
+                },
                 ..Default::default()
             };
         }
 
-        if report == FIBER0D_VOICE_FRAME_REPORT {
+        if report == self.voice_frame_report {
             let Some(decoder) = self.decoder.as_mut() else {
                 return ReportEvents::default();
             };
@@ -1157,7 +1272,7 @@ impl Fiber0dSession {
             })
             .collect();
         // A held take kept past the firmware timeout ends when the key really comes up.
-        let mut ev = if voice_key_up && !self.toggle_mode {
+        let mut ev = if voice_key_up && (!self.toggle_mode || self.auto_streams) {
             self.stop_voice()
         } else {
             ReportEvents::default()
@@ -1172,7 +1287,11 @@ impl Fiber0dSession {
         }
         self.ending = true;
         ReportEvents {
-            commands: vec![vec![0x00]],
+            commands: if self.auto_streams {
+                Vec::new()
+            } else {
+                vec![vec![0x00]]
+            },
             ..Default::default()
         }
     }
@@ -1892,6 +2011,9 @@ mod round1_voice_toggle_tests {
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
             lenient_tail: false,
+            voice_key_report: FIBER0D_VOICE_KEY_REPORT,
+            voice_frame_report: FIBER0D_VOICE_FRAME_REPORT,
+            auto_streams: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -1935,6 +2057,9 @@ mod round1_voice_toggle_tests {
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
             lenient_tail: false,
+            voice_key_report: FIBER0D_VOICE_KEY_REPORT,
+            voice_frame_report: FIBER0D_VOICE_FRAME_REPORT,
+            auto_streams: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -1999,6 +2124,9 @@ mod round1_voice_toggle_tests {
             decoder: Some(G7221Decoder::new()),
             fragments: Default::default(),
             lenient_tail: false,
+            voice_key_report: FIBER0D_VOICE_KEY_REPORT,
+            voice_frame_report: FIBER0D_VOICE_FRAME_REPORT,
+            auto_streams: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -2168,6 +2296,9 @@ mod round1_voice_toggle_tests {
             decoder: Some(G7221Decoder::new()),
             fragments: Fiber0dFragments::new(true),
             lenient_tail: true,
+            voice_key_report: FIBER0D_VOICE_KEY_REPORT,
+            voice_frame_report: FIBER0D_VOICE_FRAME_REPORT,
+            auto_streams: false,
             active: false,
             ending: false,
             voice_key_held: false,
@@ -2215,6 +2346,81 @@ mod round1_voice_toggle_tests {
         let _ = s.set_use_remote_mic(false);
         let pc_down = s.feed(1, &[0, 0, 0x3E, 0, 0, 0, 0, 0]);
         assert_eq!(pc_down.keys, vec![("hid:7:62".to_string(), true)]);
+    }
+
+    #[test]
+    fn fiber0d_issue34_0416_0301_shifted_e8_map_decodes_real_packets_end_to_end() {
+        let hex = "05010906a1018501050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025ff0507190029ff8100c0050c0901a101850319002a9c021500269c02950175108100c0050c0901a10185ec95ff7508150026ff008100c0050c0901a10185ed95ff7508150026ff008100c0050c0901a10185e995ff7508150026ff008100c0050c0901a10185e895ff7508150026ff008100c0";
+        let map: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(map.len(), 170);
+        let firmware = "TCL_RC902N_C3_V1003";
+        assert!(has_fiber0d_e8_report_structure(&map));
+        assert!(is_verified_fiber0d(firmware, &map));
+        assert_eq!(
+            select_ble_voice_protocol(&BleVoiceFingerprint {
+                firmware: firmware.to_string(),
+                report_map: map.clone(),
+                ..Default::default()
+            }),
+            Some(VoiceProtocolId::Fiber0d)
+        );
+
+        let mut s = Fiber0dSession::new(firmware, &map, true).expect("Issue #34 map is accepted");
+        assert_eq!(s.voice_key_report(), FIBER0D_E8_VOICE_KEY_REPORT);
+        assert_eq!(s.voice_frame_report(), FIBER0D_E8_VOICE_FRAME_REPORT);
+        assert!(s.auto_streams);
+        assert!(s.lenient_tail);
+
+        // Press voice key on report 1 (`0xAD` = hid:7:173) + 0xE8 `82 03 01`: suppressed key,
+        // voice starts with NO host command needed (auto-streaming firmware).
+        let kb_down = s.feed(1, &[0, 0, 0xAD, 0, 0, 0, 0, 0]);
+        assert!(kb_down.keys.is_empty());
+        let mut key_pkt = [0u8; 20];
+        key_pkt[..3].copy_from_slice(&[0x82, 0x03, 0x01]);
+        let start = s.feed(FIBER0D_E8_VOICE_KEY_REPORT, &key_pkt);
+        assert_eq!(start.voice, Some(true));
+        assert!(start.commands.is_empty());
+
+        // Real captured `rid=236` (0xEC) frame seq 0x4EB0 from Issue #34 test clip.
+        let packets: [[u8; 20]; 3] = [
+            [
+                0xb0, 0x4e, 0x00, 0x00, 0x3e, 0xf5, 0xe2, 0x47, 0x1e, 0x90, 0xaf, 0xf1, 0x85,
+                0x80, 0x56, 0x24, 0x4d, 0x55, 0x3e, 0x54,
+            ],
+            [
+                0xb0, 0x4e, 0x01, 0x00, 0x5f, 0x27, 0x26, 0x20, 0xba, 0xed, 0x0f, 0xd1, 0x5a,
+                0x8e, 0x2d, 0x60, 0x73, 0x15, 0xfe, 0x80,
+            ],
+            [
+                0xb0, 0x4e, 0x02, 0x00, 0xc6, 0x46, 0x46, 0x11, 0xc5, 0xfa, 0x49, 0x55, 0x1d,
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ];
+        let mut pcm = 0usize;
+        let mut drops = 0u32;
+        for p in packets {
+            let ev = s.feed(FIBER0D_E8_VOICE_FRAME_REPORT, &p);
+            pcm += ev.pcm_16k.len();
+            drops += ev.dropped_frames;
+        }
+        assert_eq!(pcm, 640);
+        assert_eq!(drops, 0);
+
+        // Release `0xE8` `82 03 00` even if it arrives 1 ms before keyboard up: MUST stop cleanly
+        // (never trigger 0x00/0x01 firmware-cap reopen) and emit no host commands.
+        key_pkt[2] = 0x00;
+        let stop = s.feed(FIBER0D_E8_VOICE_KEY_REPORT, &key_pkt);
+        assert!(stop.commands.is_empty());
+        assert!(s.ending);
+        assert_eq!(s.finish_voice().voice, Some(false));
+
+        // PC-mic mode passes `hid:7:173` through as a normal learnable key.
+        let _ = s.set_use_remote_mic(false);
+        let pc_up = s.feed(1, &[0; 8]);
+        assert_eq!(pc_up.keys, vec![("hid:7:173".to_string(), false)]);
     }
 
     #[test]
@@ -2457,6 +2663,16 @@ pub fn select_ble_voice_protocol(fp: &BleVoiceFingerprint) -> Option<VoiceProtoc
 
 pub const HID_MSBC_CONTROL_REPORT: u8 = 5;
 pub const HID_MSBC_AUDIO_REPORTS: [u8; 3] = [6, 7, 8];
+/// Vendor HID report that takes the stream enable / disable command (older Xiaomi remotes such as
+/// `2717:32BA` only power their microphone between these commands; newer ones stream on their own).
+pub const HID_MSBC_ENABLE_REPORT: u8 = 4;
+/// 20-byte stream command: `00 00 00 80 01 00…` starts the microphone, byte 4 = `00` stops it.
+pub fn hid_msbc_stream_command(enable: bool) -> Vec<u8> {
+    let mut cmd = vec![0u8; 20];
+    cmd[3] = 0x80;
+    cmd[4] = u8::from(enable);
+    cmd
+}
 pub const HID_MSBC_VOICE_KEY_USAGE: &str = "hid:7:62";
 /// The remote emits one frame per 7.5 ms connection event; slower intervals lose most frames.
 pub const HID_MSBC_CONN_INTERVAL: u16 = 6;
@@ -2497,6 +2713,11 @@ pub struct HidMsbcSession {
     last_audio_ms: Option<u64>,
     /// Released: decode the remote's buffered tail until this time.
     ending_until_ms: Option<u64>,
+    /// The host has sent the stream-enable command and must send the disable command to stop.
+    mic_requested: bool,
+    /// First `tick(now_ms)` observed while waiting for Report 5 `01` after `set_host_active(true)`.
+    /// Prevents `mic_requested` from staying latched forever if Report 5 never arrives.
+    pending_mic_since_ms: Option<u64>,
     pub active: bool,
 }
 
@@ -2519,6 +2740,8 @@ impl HidMsbcSession {
             started_ms: 0,
             last_audio_ms: None,
             ending_until_ms: None,
+            mic_requested: false,
+            pending_mic_since_ms: None,
             active: false,
         })
     }
@@ -2529,6 +2752,24 @@ impl HidMsbcSession {
 
     pub fn has_report_ids(&self) -> bool {
         self.hid.has_ids
+    }
+
+    /// Host-driven stream request (the app started/stopped capturing). Older Xiaomi remotes need
+    /// the Report 4 enable command before they power the microphone; newer ones ignore it and
+    /// stream on their own Report 5 edge. Idempotent with the Report 5 handler.
+    pub fn set_host_active(&mut self, active: bool) -> ReportEvents {
+        if !active {
+            return self.finish_voice();
+        }
+        if self.decoder.is_some() && !self.mic_requested {
+            self.mic_requested = true;
+            self.pending_mic_since_ms = None;
+            return ReportEvents {
+                commands: vec![hid_msbc_stream_command(true)],
+                ..Default::default()
+            };
+        }
+        ReportEvents::default()
     }
 
     pub fn set_use_remote_mic(&mut self, enabled: bool) -> ReportEvents {
@@ -2563,13 +2804,28 @@ impl HidMsbcSession {
                     if let Some(d) = self.decoder.as_mut() {
                         d.reset();
                     }
-                    ReportEvents {
+                    let mut ev = ReportEvents {
                         voice: Some(true),
                         voice_restarted: restarted,
                         ..Default::default()
+                    };
+                    // Older Xiaomi remotes (`2717:32BA`) only stream after the host enables the mic.
+                    self.pending_mic_since_ms = None;
+                    if !self.mic_requested {
+                        self.mic_requested = true;
+                        ev.commands.push(hid_msbc_stream_command(true));
                     }
+                    ev
                 }
-                Some(0) => self.begin_tail(now_ms),
+                Some(0) => {
+                    let mut ev = self.begin_tail(now_ms);
+                    self.pending_mic_since_ms = None;
+                    if self.mic_requested {
+                        self.mic_requested = false;
+                        ev.commands.push(hid_msbc_stream_command(false));
+                    }
+                    ev
+                }
                 _ => ReportEvents::default(),
             };
         }
@@ -2611,9 +2867,16 @@ impl HidMsbcSession {
         ReportEvents::default()
     }
 
-    /// End a take whose audio never started or stopped (lost release / out of range).
+    /// End a take whose audio never started or stopped (lost release / out of range), and time out
+    /// a host-requested Report 4 mic enable if Report 5 `01` never arrives.
     pub fn tick(&mut self, now_ms: u64) -> ReportEvents {
         if !self.active {
+            if self.mic_requested {
+                let since = *self.pending_mic_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) > HID_MSBC_NO_AUDIO_TIMEOUT_MS {
+                    return self.finish_voice();
+                }
+            }
             return ReportEvents::default();
         }
         if let Some(until) = self.ending_until_ms {
@@ -2679,16 +2942,24 @@ impl HidMsbcSession {
     pub fn finish_voice(&mut self) -> ReportEvents {
         self.partial.clear();
         self.ending_until_ms = None;
+        self.pending_mic_since_ms = None;
         let was_active = self.active;
         self.active = false;
-        ReportEvents {
+        let mut ev = ReportEvents {
             voice: was_active.then_some(false),
             ..Default::default()
+        };
+        if self.mic_requested {
+            self.mic_requested = false;
+            ev.commands.push(hid_msbc_stream_command(false));
         }
+        ev
     }
 
     pub fn disconnect(&mut self) -> ReportEvents {
         self.hid.clear_state();
+        self.mic_requested = false;
+        self.pending_mic_since_ms = None;
         self.finish_voice()
     }
 }

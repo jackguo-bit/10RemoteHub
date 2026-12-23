@@ -458,6 +458,23 @@ pub trait PlatformBackend: Send + Sync {
     fn pick_path_dialog(&self, _kind: &str) -> Result<Option<String>, String> {
         Err("当前系统暂不支持系统文件选择器。".to_string())
     }
+    /// Open native OS Save As dialog for a JSON backup/profile file. Returns `Ok(None)` if cancelled.
+    fn save_json_file_dialog(
+        &self,
+        _title: &str,
+        _default_dir: Option<&std::path::Path>,
+        _default_name: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        Err("当前系统暂不支持原生文件保存对话框。".to_string())
+    }
+    /// Open native OS Open File dialog filtered to JSON files. Returns `Ok(None)` if cancelled.
+    fn open_json_file_dialog(
+        &self,
+        _title: &str,
+        _default_dir: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        Err("当前系统暂不支持原生文件选择对话框。".to_string())
+    }
     fn run_app_menu(&self, application: &str, path: &[String]) -> Result<(), String>;
     fn foreground_app_id(&self) -> Option<String>;
     /// Probe whether the OS native Alt+Tab / Cmd+Tab app switcher currently has focus.

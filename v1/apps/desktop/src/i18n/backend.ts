@@ -125,6 +125,16 @@ const EXACT_MESSAGES_EN: Record<string, string> = {
   "按住语音键期间没有收到遥控器的声音。有一批接收器要松开语音键后才开始传声音，用不了「按住说话」：请到语音设置把录音方式改成「按一下开始，再按结束」再试。":
     "No remote audio arrived while the voice key was held. Some receivers only send audio after the key is released, so Hold to Talk cannot work with them: switch the recording mode to Press to Toggle in voice settings.",
   "遥控器麦克风接口（MI_03）暂未打开，按键仍可正常使用。": "Remote microphone interface (MI_03) is not open yet; remote buttons still work normally.",
+  "未找到虚拟麦克风驱动文件，请重新运行 10RemoteHub 安装包完成安装。":
+    "Virtual microphone driver file not found — please re-run the 10RemoteHub installer.",
+  "虚拟麦克风已就绪，无需重新加载。": "Virtual microphone is already ready — no reload needed.",
+  "已取消重新加载虚拟麦克风。": "Virtual microphone reload cancelled.",
+  "已重新加载虚拟麦克风驱动，10RemoteHub Microphone 已就绪。":
+    "Virtual microphone reloaded — 10RemoteHub Microphone is now ready.",
+  "已重启系统音频服务，但仍未检测到 10RemoteHub Microphone，请尝试重新运行 10RemoteHub 安装包或重启电脑。":
+    "Audio service restarted, but 10RemoteHub Microphone was still not detected. Try re-running the installer or rebooting.",
+  "重启系统音频服务失败，请尝试重新运行 10RemoteHub 安装包。":
+    "Failed to restart the audio service — try re-running the 10RemoteHub installer.",
 };
 
 const PATTERN_MESSAGES_EN: [RegExp, (...args: string[]) => string][] = [

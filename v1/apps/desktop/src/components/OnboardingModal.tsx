@@ -107,7 +107,8 @@ export function evaluateOnboardingReadiness(params: {
     if (!inputOk) pendingCount += 1;
     if (needsRemoteMic && !micOk) pendingCount += 1;
     if (!hasRemotes) pendingCount += 1;
-    const macAllPermsOk = accessOk && inputOk && (!needsRemoteMic || micOk);
+    const macCorePermsOk = accessOk && inputOk;
+  const macAllPermsOk = macCorePermsOk && (!needsRemoteMic || micOk);
     const firstPendingStep = !macAllPermsOk ? 0 : !hasRemotes ? 1 : null;
     return { firstPendingStep, pendingCount, complete: firstPendingStep === null };
   }
@@ -144,10 +145,54 @@ export function evaluateOnboardingInitialStep(params: {
   return evaluateOnboardingReadiness(params).firstPendingStep;
 }
 
+export interface StartupOnboardingDecision {
+  open: boolean;
+  initialStep: number;
+  /** True when an already-onboarded macOS user is missing Accessibility or Input Monitoring (e.g. first upgrade to Developer ID signing). */
+  macPermissionOnly: boolean;
+  markCompleted: boolean;
+}
+
+/**
+ * Decides whether to auto-open the setup / permission modal on startup.
+ * Fresh installs open the full wizard when prerequisites are pending; existing macOS users who
+ * completed onboarding previously still get a focused permission re-grant dialog whenever
+ * Accessibility or Input Monitoring stops taking effect (such as switching from ad-hoc to
+ * Apple Developer ID signing in v1.1.4).
+ */
+export function evaluateStartupOnboarding(params: {
+  isMac: boolean;
+  isWin: boolean;
+  onboardingCompleted: boolean;
+  permissions: PermissionsSnapshot | null;
+  status: SourceStatus | null;
+  receiver?: UsbReceiverState | null;
+  remotes: RemoteData[];
+  activeRemote: RemoteData | null;
+}): StartupOnboardingDecision {
+  const { isMac, onboardingCompleted, permissions } = params;
+  if (onboardingCompleted) {
+    if (
+      isMac &&
+      permissions &&
+      (!permissions.accessibility_granted || !permissions.input_monitoring_granted)
+    ) {
+      return { open: true, initialStep: 0, macPermissionOnly: true, markCompleted: false };
+    }
+    return { open: false, initialStep: 0, macPermissionOnly: false, markCompleted: false };
+  }
+  const firstPending = evaluateOnboardingInitialStep(params);
+  if (firstPending !== null) {
+    return { open: true, initialStep: firstPending, macPermissionOnly: false, markCompleted: false };
+  }
+  return { open: false, initialStep: 0, macPermissionOnly: false, markCompleted: true };
+}
+
 interface OnboardingModalProps {
   isMac: boolean;
   isWin?: boolean;
   initialStep?: number;
+  macPermissionOnly?: boolean;
   permissions: PermissionsSnapshot | null;
   status: SourceStatus | null;
   receiver?: UsbReceiverState | null;
@@ -176,6 +221,7 @@ export function OnboardingModal({
   isMac,
   isWin = !isMac,
   initialStep = 0,
+  macPermissionOnly = false,
   permissions,
   status,
   receiver = null,
@@ -198,25 +244,28 @@ export function OnboardingModal({
   onClose,
 }: OnboardingModalProps) {
   const { tr, tf } = useI18n();
-  const steps: { id: StepKind; label: string }[] = isMac
-    ? [
-        { id: "mac_perms", label: tr("系统授权", "Permissions") },
-        { id: "remote", label: tr("添加遥控器", "Add Remote") },
-        { id: "verify", label: tr("按一下测试", "Key Test") },
-        { id: "done", label: tr("开始使用", "Ready") },
-      ]
-    : isWin
+  const isMacRegrantMode = isMac && macPermissionOnly;
+  const steps: { id: StepKind; label: string }[] = isMacRegrantMode
+    ? [{ id: "mac_perms", label: tr("系统授权", "Permissions") }]
+    : isMac
       ? [
+          { id: "mac_perms", label: tr("系统授权", "Permissions") },
           { id: "remote", label: tr("添加遥控器", "Add Remote") },
-          { id: "win_setup", label: tr("组件确认", "Components") },
           { id: "verify", label: tr("按一下测试", "Key Test") },
           { id: "done", label: tr("开始使用", "Ready") },
         ]
-      : [
-          { id: "remote", label: tr("添加遥控器", "Add Remote") },
-          { id: "verify", label: tr("按一下测试", "Key Test") },
-          { id: "done", label: tr("开始使用", "Ready") },
-        ];
+      : isWin
+        ? [
+            { id: "remote", label: tr("添加遥控器", "Add Remote") },
+            { id: "win_setup", label: tr("组件确认", "Components") },
+            { id: "verify", label: tr("按一下测试", "Key Test") },
+            { id: "done", label: tr("开始使用", "Ready") },
+          ]
+        : [
+            { id: "remote", label: tr("添加遥控器", "Add Remote") },
+            { id: "verify", label: tr("按一下测试", "Key Test") },
+            { id: "done", label: tr("开始使用", "Ready") },
+          ];
 
   const [stepIdx, setStepIdx] = useState(
     Math.max(0, Math.min(steps.length - 1, initialStep))
@@ -267,7 +316,8 @@ export function OnboardingModal({
   const needsRemoteMic = activeRemote?.voice.mic_source === "remote" && !isUsbAudioMic;
   const remoteHasVoiceProto = Boolean(activeRemote?.voice_protocol) && !isUsbAudioMic;
   const voiceChannelReady = !remoteHasVoiceProto || status?.voice.state === "ready";
-  const macAllPermsOk = accessOk && inputOk && (!needsRemoteMic || micOk);
+  const macCorePermsOk = accessOk && inputOk;
+  const macAllPermsOk = macCorePermsOk && (!needsRemoteMic || micOk);
   const winSetupDone =
     (!receiverNeeded || exclusiveOk) && (!needsRemoteMic || (micOk && voiceChannelReady));
 
@@ -292,54 +342,71 @@ export function OnboardingModal({
       <div className="rh-modal-card rh-guide-modal">
         <div className="rh-modal-head">
           <div>
-            <h3 className="rh-modal-title">{tr("10RemoteHub · 快速上手", "10RemoteHub · Quick Setup")}</h3>
+            <h3 className="rh-modal-title">
+              {isMacRegrantMode
+                ? tr("10RemoteHub · 重新确认 macOS 系统授权", "10RemoteHub · Re-confirm macOS Permissions")
+                : tr("10RemoteHub · 快速上手", "10RemoteHub · Quick Setup")}
+            </h3>
             <div className="rh-card-caption">
-              {isMac
-                ? tr("macOS 安装包已内置全部组件，只需按下面几步确认即可使用", "All macOS components are bundled — confirm these steps to get started")
-                : tr("按下面几步完成遥控器接入与验证，随时可跳过或重新打开", "Follow these steps to connect and verify your remote (skip or reopen anytime)")}
+              {isMacRegrantMode
+                ? tr(
+                    "你的遥控器和按键配置已完整保留。1.1.4 起升级为苹果官方正式签名，老用户覆盖升级后需重勾一次权限（以后再升级永久保留）。",
+                    "Your remotes and mappings are intact. Starting in v1.1.4, official Apple Developer ID signing requires re-enabling macOS permissions once (future upgrades preserve them)."
+                  )
+                : isMac
+                  ? tr("macOS 安装包已内置全部组件，只需按下面几步确认即可使用", "All macOS components are bundled — confirm these steps to get started")
+                  : tr("按下面几步完成遥控器接入与验证，随时可跳过或重新打开", "Follow these steps to connect and verify your remote (skip or reopen anytime)")}
             </div>
           </div>
           <button type="button" className="rh-btn is-sm is-quiet" onClick={onClose}>
-            {tr("稍后再说", "Later")}
+            {isMacRegrantMode && macCorePermsOk ? tr("完成", "Done") : tr("稍后再说", "Later")}
           </button>
         </div>
 
         {/* Stepper progress bar */}
-        <ol
-          className="rh-stepper"
-          style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}
-          aria-label={tr("上手步骤", "Setup steps")}
-        >
-          {steps.map((s, idx) => {
-            const done =
-              (s.id === "mac_perms" && macAllPermsOk) ||
-              (s.id === "remote" && hasRemotes) ||
-              (s.id === "win_setup" && winSetupDone) ||
-              (s.id === "verify" && Boolean(verifiedKeyName));
-            const active = idx === stepIdx;
-            return (
-              <li key={s.id} className="rh-stepper-item">
-                <button
-                  type="button"
-                  className={`rh-stepper-btn ${active ? "is-active" : ""} ${done ? "is-done" : ""}`}
-                  onClick={() => setStepIdx(idx)}
-                >
-                  <span className="rh-stepper-num">{done ? "✓" : idx + 1}</span>
-                  <span>{s.label}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ol>
+        {!isMacRegrantMode && (
+          <ol
+            className="rh-stepper"
+            style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}
+            aria-label={tr("上手步骤", "Setup steps")}
+          >
+            {steps.map((s, idx) => {
+              const done =
+                (s.id === "mac_perms" && macAllPermsOk) ||
+                (s.id === "remote" && hasRemotes) ||
+                (s.id === "win_setup" && winSetupDone) ||
+                (s.id === "verify" && Boolean(verifiedKeyName));
+              const active = idx === stepIdx;
+              return (
+                <li key={s.id} className="rh-stepper-item">
+                  <button
+                    type="button"
+                    className={`rh-stepper-btn ${active ? "is-active" : ""} ${done ? "is-done" : ""}`}
+                    onClick={() => setStepIdx(idx)}
+                  >
+                    <span className="rh-stepper-num">{done ? "✓" : idx + 1}</span>
+                    <span>{s.label}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        )}
 
         {/* Animated step content */}
         <div key={current.id} className="rh-guide-stage">
           {current.id === "mac_perms" && (
             <div className="rh-card-body">
               <div className="rh-guide-heading">
-                {macAllPermsOk ? tr("系统授权已全部就绪", "All System Permissions Granted") : tr("第 1 步：开启 macOS 系统授权", "Step 1: Enable macOS Permissions")}
+                {isMacRegrantMode
+                  ? macCorePermsOk
+                    ? tr("系统授权已恢复生效，以后升级不会再掉", "Permissions Restored — Preserved on Future Upgrades")
+                    : tr("请重新勾选下面 2 项权限（若看似已勾，点「已勾选仍未生效？」）", "Re-enable the 2 permissions below (if already checked, click \"Still not working?\")")
+                  : macAllPermsOk
+                    ? tr("系统授权已全部就绪", "All System Permissions Granted")
+                    : tr("第 1 步：开启 macOS 系统授权", "Step 1: Enable macOS Permissions")}
               </div>
-              <p className="rh-card-caption">{ONBOARDING_COPY.macPermIntro}</p>
+              {!isMacRegrantMode && <p className="rh-card-caption">{ONBOARDING_COPY.macPermIntro}</p>}
 
               <div className="rh-guide-list">
                 <div className={`rh-guide-item ${accessOk ? "is-ok" : ""}`}>
@@ -436,10 +503,30 @@ export function OnboardingModal({
                 </button>
               </div>
 
-              {micOk && (
+              {micOk ? (
                 <div className="rh-card-caption">
                   {tr("✓ 虚拟麦克风组件已随安装包自动就绪，无需额外安装。", "✓ Virtual microphone driver is already installed and ready.")}
                 </div>
+              ) : (
+                onInstallVirtualMic && (
+                  <div className="rh-guide-tip" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <span>
+                      {tr(
+                        "虚拟麦克风暂未在系统中注册（冷开机偶发）。点右侧可一键重载音频服务（声音中断 1–2 秒）。",
+                        "Virtual microphone is not currently registered (can happen after cold boot). Click Reload to restart the audio service (1–2 s pause)."
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="rh-btn is-sm is-primary"
+                      style={{ flexShrink: 0 }}
+                      disabled={virtualMicBusy}
+                      onClick={() => void onInstallVirtualMic()}
+                    >
+                      {virtualMicBusy ? tr("正在修复…", "Reloading…") : tr("修复虚拟麦克风", "Reload Virtual Mic")}
+                    </button>
+                  </div>
+                )
               )}
             </div>
           )}
@@ -711,39 +798,55 @@ export function OnboardingModal({
         {/* Footer navigation */}
         <div className="rh-modal-footer">
           <span className="rh-card-caption">
-            {tf("步骤 {cur} / {total}", "Step {cur} of {total}", { cur: stepIdx + 1, total: steps.length })}
+            {isMacRegrantMode
+              ? macCorePermsOk
+                ? tr("全部系统授权已就绪，可以直接使用遥控器了", "All permissions ready — your remote is active")
+                : tr("勾选后状态会自动变绿（部分系统勾选输入监控后需重启一次应用）", "Status turns green automatically (Input Monitoring may require one app restart)")
+              : tf("步骤 {cur} / {total}", "Step {cur} of {total}", { cur: stepIdx + 1, total: steps.length })}
           </span>
           <div className="rh-modal-footer-right">
-            {stepIdx > 0 && (
+            {isMacRegrantMode ? (
               <button
                 type="button"
-                className="rh-btn"
-                onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
+                className={macCorePermsOk ? "rh-btn is-primary" : "rh-btn"}
+                onClick={onClose}
               >
-                {tr("上一步", "Back")}
+                {macCorePermsOk ? tr("完成，回到主界面", "Done") : tr("稍后再说", "Later")}
               </button>
-            )}
-            {current.id === "done" ? (
-              <>
-                <button type="button" className="rh-btn" onClick={onFinishToVoice}>
-                  {tr("前往语音设置", "Voice Settings")}
-                </button>
-                <button
-                  type="button"
-                  className="rh-btn is-primary"
-                  onClick={onFinishToMapping}
-                >
-                  {tr("进入按键映射", "Open Key Mapping")}
-                </button>
-              </>
             ) : (
-              <button
-                type="button"
-                className="rh-btn is-primary"
-                onClick={() => setStepIdx((i) => Math.min(steps.length - 1, i + 1))}
-              >
-                {tr("下一步", "Next")}
-              </button>
+              <>
+                {stepIdx > 0 && (
+                  <button
+                    type="button"
+                    className="rh-btn"
+                    onClick={() => setStepIdx((i) => Math.max(0, i - 1))}
+                  >
+                    {tr("上一步", "Back")}
+                  </button>
+                )}
+                {current.id === "done" ? (
+                  <>
+                    <button type="button" className="rh-btn" onClick={onFinishToVoice}>
+                      {tr("前往语音设置", "Voice Settings")}
+                    </button>
+                    <button
+                      type="button"
+                      className="rh-btn is-primary"
+                      onClick={onFinishToMapping}
+                    >
+                      {tr("进入按键映射", "Open Key Mapping")}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="rh-btn is-primary"
+                    onClick={() => setStepIdx((i) => Math.min(steps.length - 1, i + 1))}
+                  >
+                    {tr("下一步", "Next")}
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>

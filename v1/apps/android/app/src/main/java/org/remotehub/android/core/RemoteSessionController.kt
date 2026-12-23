@@ -1167,8 +1167,17 @@ class RemoteSessionController(
         }
     }
 
-    fun deleteAppLayer(layerId: String) {
+    fun deleteAppLayer(layerId: String, expectedRemoteId: String? = null) {
         val active = _uiState.value.activeRemote ?: return
+        if (expectedRemoteId != null && active.id != expectedRemoteId) {
+            _uiState.update { it.copy(statusMessage = "当前遥控器已切换，已取消删除。") }
+            return
+        }
+        val target = active.appLayers.firstOrNull { it.id == layerId }
+        if (target == null) {
+            _uiState.update { it.copy(statusMessage = "未找到该应用层，可能已被删除。") }
+            return
+        }
         val next = _uiState.value.remotes.map { remote ->
             if (remote.id == active.id) {
                 remote.copy(appLayers = remote.appLayers.filterNot { it.id == layerId })
@@ -1178,7 +1187,7 @@ class RemoteSessionController(
         _uiState.update {
             it.copy(
                 editingLayerId = if (it.editingLayerId == layerId) null else it.editingLayerId,
-                statusMessage = "已删除该应用层。",
+                statusMessage = "已删除「${target.appName}」应用层。",
             )
         }
     }

@@ -3,6 +3,7 @@
 pub mod chat_focus_engine;
 pub mod cli_ipc;
 pub mod engine;
+pub mod native_hud;
 pub mod overlays;
 pub mod platform;
 pub mod usb_0416;
@@ -12,6 +13,11 @@ pub use cli_ipc::{
     CliIpcRequest, CliIpcResponse, CliIpcServer, send_live_request, send_live_request_checked,
 };
 pub use engine::{RuntimeEngine, UiNotification};
+pub use native_hud::{
+    HUD_CARD_MARGIN, NINE_KEY_HIGHLIGHT_MS, NativeGridCell, NativeHudContent, NativeHudModel,
+    NativeHudOptions, NativeHudPalette, NativeNineKeyCandidate, NativeNineKeyKey, hud_uses_native,
+    localize_hud_message,
+};
 pub use overlays::{CheatSheetEntry, HudGridCell, HudSnapshot, OverlayEffect, OverlayManager};
 pub use platform::{
     AppMenuEntry, AudioOutputDeviceInfo, ChatFocusAppEntry, ChatFocusConfig, ChatFocusStatusEntry,

@@ -2,7 +2,9 @@
 //! decoupled key/voice health model (zero fake green lights), and Raw Input canonicalizer.
 
 pub mod ble_voice;
+pub mod file_dialog;
 pub mod keytap;
+pub mod native_hud;
 pub mod raw_input;
 pub mod vmic_state;
 pub mod wasapi;
@@ -15,6 +17,9 @@ pub mod win_uia;
 pub mod winuhid;
 pub mod winusb_ops;
 
+#[cfg(target_os = "windows")]
+pub use native_hud::WinNativeHud;
+pub use native_hud::windows_is_dark_mode;
 pub use raw_input::{
     SuppressionFilter, WatchKey, canonical_win_keyboard_trigger, canonical_win_trigger,
     parse_raw_device_vid_pid, windows_scan_for_trigger, windows_scan_to_hid7,

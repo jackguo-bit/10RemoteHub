@@ -84,8 +84,11 @@ const HELD_KEY_REPEAT_INTERVAL_MS: u64 = 40;
 /// How long a receiver-opened USB voice stream waits for the voice key's HID press.
 const UNCLAIMED_USB_STREAM_MS: u64 = 1_500;
 /// A receiver voice key press this soon after the receiver reported a release is a bounce or a
-/// repeat of the same press (`XFDA400_B`), not a new press.
+/// repeat of the same press (`XFDA400_B`), not a new press (used in Toggle mode).
 const RECEIVER_VOICE_KEY_BOUNCE_MS: u64 = 600;
+/// Shorter bounce window (ms) for Hold mode: filters microswitch bounce without swallowing rapid
+/// consecutive push-to-talk presses (PR #39).
+const RECEIVER_VOICE_KEY_HOLD_BOUNCE_MS: u64 = 80;
 /// The HID code of a press the receiver already reported arrives within this time.
 const RECEIVER_VOICE_KEY_PAIR_MS: u64 = 1_000;
 /// Held this long with no remote audio, a 「按住说话」 press shows the 「按一下」 hint.
@@ -2113,12 +2116,21 @@ impl RuntimeEngine {
                 let Some(trigger) = self.receiver_voice_trigger() else {
                     return (None, notes);
                 };
+                let bounce_ms = if self
+                    .library
+                    .active_remote()
+                    .is_some_and(|r| r.voice.record_mode == RecordMode::Hold)
+                {
+                    RECEIVER_VOICE_KEY_HOLD_BOUNCE_MS
+                } else {
+                    RECEIVER_VOICE_KEY_BOUNCE_MS
+                };
                 let merge = &mut self.receiver_voice_key;
                 if down {
                     // Repeats while held, and a bounce right after a release, are not new presses.
                     let bounce = merge
                         .receiver_up_at_ms
-                        .is_some_and(|t| now_ms.saturating_sub(t) < RECEIVER_VOICE_KEY_BOUNCE_MS);
+                        .is_some_and(|t| now_ms.saturating_sub(t) < bounce_ms);
                     if merge.down || bounce {
                         return (None, notes);
                     }

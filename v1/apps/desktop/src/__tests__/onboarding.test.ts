@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   evaluateOnboardingInitialStep,
   evaluateOnboardingReadiness,
+  evaluateStartupOnboarding,
   isReceiverNeeded,
 } from "../components/OnboardingModal";
 import type { PermissionsSnapshot, RemoteData, SourceStatus } from "../types";
@@ -239,5 +240,97 @@ describe("Windows receiver step uses the receiver's own state", () => {
     const r2 = evaluateOnboardingReadiness({ ...both, receiver: { present: false, taken_over: false } });
     expect(r2.complete).toBe(true);
     expect(r2.pendingCount).toBe(0);
+  });
+});
+
+describe("evaluateStartupOnboarding (macOS v1.1.4 Developer ID re-grant)", () => {
+  it("opens focused macOS permission re-grant dialog for existing users missing Accessibility or Input Monitoring", () => {
+    const missingAccess = evaluateStartupOnboarding({
+      isMac: true,
+      isWin: false,
+      onboardingCompleted: true,
+      permissions: {
+        accessibility_granted: false,
+        input_monitoring_granted: true,
+        virtual_mic_installed: true,
+        driver_service_installed: false,
+        platform: "darwin",
+      },
+      status: null,
+      remotes: [SAMPLE_REMOTE],
+      activeRemote: SAMPLE_REMOTE,
+    });
+    expect(missingAccess).toEqual({
+      open: true,
+      initialStep: 0,
+      macPermissionOnly: true,
+      markCompleted: false,
+    });
+
+    const missingInput = evaluateStartupOnboarding({
+      isMac: true,
+      isWin: false,
+      onboardingCompleted: true,
+      permissions: {
+        accessibility_granted: true,
+        input_monitoring_granted: false,
+        virtual_mic_installed: true,
+        driver_service_installed: false,
+        platform: "darwin",
+      },
+      status: null,
+      remotes: [SAMPLE_REMOTE],
+      activeRemote: SAMPLE_REMOTE,
+    });
+    expect(missingInput.open).toBe(true);
+    expect(missingInput.macPermissionOnly).toBe(true);
+  });
+
+  it("stays quiet for existing macOS users once both permissions are active", () => {
+    const ok = evaluateStartupOnboarding({
+      isMac: true,
+      isWin: false,
+      onboardingCompleted: true,
+      permissions: {
+        accessibility_granted: true,
+        input_monitoring_granted: true,
+        virtual_mic_installed: true,
+        driver_service_installed: false,
+        platform: "darwin",
+      },
+      status: null,
+      remotes: [SAMPLE_REMOTE],
+      activeRemote: SAMPLE_REMOTE,
+    });
+    expect(ok).toEqual({
+      open: false,
+      initialStep: 0,
+      macPermissionOnly: false,
+      markCompleted: false,
+    });
+  });
+
+  it("preserves full wizard flow for fresh macOS users", () => {
+    const fresh = evaluateStartupOnboarding({
+      isMac: true,
+      isWin: false,
+      onboardingCompleted: false,
+      permissions: {
+        accessibility_granted: false,
+        input_monitoring_granted: false,
+        virtual_mic_installed: true,
+        driver_service_installed: false,
+        platform: "darwin",
+      },
+      status: null,
+      remotes: [],
+      activeRemote: null,
+    });
+    expect(fresh).toEqual({
+      open: true,
+      initialStep: 0,
+      macPermissionOnly: false,
+      markCompleted: false,
+    });
   });
 });

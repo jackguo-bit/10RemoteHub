@@ -11,9 +11,11 @@ set -euo pipefail
 V1_DIR="$(cd "$(dirname "$0")/../../../.." && pwd)"
 TARGETS=("$@")
 (( ${#TARGETS} )) || TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+TAURI_TARGET_DIR="${CARGO_TARGET_DIR:-${V1_DIR}/apps/desktop/src-tauri/target}"
+WORKSPACE_TARGET_DIR="${CARGO_TARGET_DIR:-${V1_DIR}/target}"
 
 unset RUSTFLAGS
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/home"$'\x1f'"--remap-path-prefix=${V1_DIR}=/src"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/home"$'\x1f'"--remap-path-prefix=${V1_DIR}=/src"$'\x1f'"--remap-path-prefix=${WORKSPACE_TARGET_DIR}=/target"
 
 cd "${V1_DIR}"
 for T in "${TARGETS[@]}"; do
@@ -22,13 +24,13 @@ for T in "${TARGETS[@]}"; do
   cargo build --release --target "${T}" -p remotehub-hal-macos --bin remotehub-mac-helper
   cargo build --release --target "${T}" -p remotehub-cli
   (cd apps/desktop && pnpm tauri build --target "${T}" --bundles app)
-  for b in "apps/desktop/src-tauri/target/${T}/release/10RemoteHub" "target/${T}/release/remotehub-mac-helper" \
-           "target/${T}/release/10remotehub-cli"; do
-    if strings -a "${b}" | grep -qE "${HOME}|${V1_DIR}"; then
+  for b in "${TAURI_TARGET_DIR}/${T}/release/10RemoteHub" "${WORKSPACE_TARGET_DIR}/${T}/release/remotehub-mac-helper" \
+           "${WORKSPACE_TARGET_DIR}/${T}/release/10remotehub-cli"; do
+    if strings -a "${b}" | grep -qE "${HOME}|${V1_DIR}|${WORKSPACE_TARGET_DIR}"; then
       echo "ERROR: ${b} still contains a local path" >&2
       exit 1
     fi
   done
-  ls -d "apps/desktop/src-tauri/target/${T}/release/bundle/macos/10RemoteHub.app"
+  ls -d "${TAURI_TARGET_DIR}/${T}/release/bundle/macos/10RemoteHub.app"
 done
 echo BUILD_DONE

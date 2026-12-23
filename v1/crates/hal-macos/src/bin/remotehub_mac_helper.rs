@@ -10,7 +10,8 @@
 //!   HID drivers are cleanly restored whenever the GUI exits or disconnects.
 
 use remotehub_hal_macos::{
-    HELPER_INSTALL_DIR, HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, HelperEvent, HelperRequest,
+    DEFAULT_AUDIO_PLUGIN_PATH, HELPER_INSTALL_DIR, HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH,
+    HelperEvent, HelperRequest,
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -61,10 +62,103 @@ mod daemon {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    const MAX_HELPER_CONNS: usize = 8;
+    const MAX_REQ_LINE_BYTES: usize = 4096;
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
+
+    struct ConnSlot(Arc<AtomicUsize>);
+
+    impl ConnSlot {
+        fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+            let mut cur = counter.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_HELPER_CONNS {
+                    return None;
+                }
+                match counter.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self(Arc::clone(counter))),
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    impl Drop for ConnSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    enum LineRead {
+        Line(String),
+        Eof,
+        Timeout,
+        TooLong,
+        Error,
+    }
+
+    fn read_bounded_line(
+        reader: &mut BufReader<UnixStream>,
+        max_bytes: usize,
+        deadline: Option<Instant>,
+    ) -> LineRead {
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            if let Some(dl) = deadline {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return LineRead::Timeout;
+                };
+                let _ = reader.get_ref().set_read_timeout(Some(rem));
+            }
+            let avail = match reader.fill_buf() {
+                Ok(b) if b.is_empty() => {
+                    return if buf.is_empty() {
+                        LineRead::Eof
+                    } else {
+                        LineRead::Line(String::from_utf8_lossy(&buf).into_owned())
+                    };
+                }
+                Ok(b) => b,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if deadline.is_some() {
+                        continue;
+                    }
+                    return LineRead::Timeout;
+                }
+                Err(_) => return LineRead::Error,
+            };
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if buf.len().saturating_add(take) > max_bytes {
+                    reader.consume(take);
+                    return LineRead::TooLong;
+                }
+                buf.extend_from_slice(&avail[..take]);
+                reader.consume(take);
+                return LineRead::Line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            let len = avail.len();
+            if buf.len().saturating_add(len) > max_bytes {
+                reader.consume(len);
+                return LineRead::TooLong;
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
+    }
 
     #[link(name = "SystemConfiguration", kind = "framework")]
     unsafe extern "C" {
@@ -235,7 +329,65 @@ mod daemon {
         let _ = child.wait();
     }
 
-    fn handle_client(stream: UnixStream, last_session: &mut Option<Instant>) {
+    fn execute_reload_audio_checked(
+        peer: &UnixStream,
+        last_reload: &Mutex<Option<Instant>>,
+    ) -> HelperEvent {
+        if !is_console_user_peer(peer) {
+            return HelperEvent::ReloadAudioResult {
+                ok: false,
+                detail: "当前会话无权执行音频服务重载（非控制台登录用户）".to_string(),
+            };
+        }
+        if !Path::new(DEFAULT_AUDIO_PLUGIN_PATH).exists() {
+            return HelperEvent::ReloadAudioResult {
+                ok: false,
+                detail: "未找到虚拟麦克风驱动文件，请重新运行 10RemoteHub 安装包".to_string(),
+            };
+        }
+        {
+            let mut guard = last_reload.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *guard {
+                if prev.elapsed() < Duration::from_secs(5) {
+                    return HelperEvent::ReloadAudioResult {
+                        ok: true,
+                        detail: "核心音频服务刚刚已重载".to_string(),
+                    };
+                }
+            }
+            *guard = Some(Instant::now());
+        }
+        capture_log("reloading coreaudiod on console user request");
+        match Command::new("/usr/bin/killall").arg("coreaudiod").status() {
+            Ok(st) if st.success() => HelperEvent::ReloadAudioResult {
+                ok: true,
+                detail: "已重启核心音频服务".to_string(),
+            },
+            Ok(st) => HelperEvent::ReloadAudioResult {
+                ok: false,
+                detail: format!("重启核心音频服务失败（退出码 {:?}）", st.code()),
+            },
+            Err(e) => HelperEvent::ReloadAudioResult {
+                ok: false,
+                detail: format!("无法执行音频服务重载：{e}"),
+            },
+        }
+    }
+
+    fn handle_reload_audio(mut stream: UnixStream, last_reload: &Mutex<Option<Instant>>) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let ev = execute_reload_audio_checked(&stream, last_reload);
+        let _ = writeln!(stream, "{}", serde_json::to_string(&ev).unwrap_or_default());
+        let _ = stream.flush();
+    }
+
+    fn handle_client(
+        stream: UnixStream,
+        mut reader: BufReader<UnixStream>,
+        initial_req: Option<HelperRequest>,
+        last_session: &mut Option<Instant>,
+        last_reload: &Mutex<Option<Instant>>,
+    ) {
         if !is_console_user_peer(&stream) {
             return;
         }
@@ -264,7 +416,6 @@ mod daemon {
         let Ok(mut writer_for_pong) = stream.try_clone() else {
             return;
         };
-        let mut reader = BufReader::new(stream);
 
         if let Some(prev) = *last_session {
             let since = prev.elapsed();
@@ -355,53 +506,64 @@ mod daemon {
         });
 
         let mut last_heartbeat = Instant::now();
-        let mut req_line = String::new();
+        let mut pending_first = initial_req;
         while session_alive.load(Ordering::Relaxed) {
             if last_heartbeat.elapsed() > Duration::from_secs(6) {
                 break;
             }
-            req_line.clear();
-            match reader.read_line(&mut req_line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = req_line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(req) = serde_json::from_str::<HelperRequest>(trimmed) else {
-                        continue;
-                    };
-                    match req {
-                        HelperRequest::Ping => {
-                            last_heartbeat = Instant::now();
-                            let pong = HelperEvent::Pong {
-                                version: HELPER_PROTOCOL_VERSION,
-                                keys_ready: keys_ready.load(Ordering::Relaxed),
-                                voice_ready: voice_ready.load(Ordering::Relaxed),
-                            };
-                            let text = serde_json::to_string(&pong).unwrap_or_default();
-                            if writeln!(writer_for_pong, "{text}").is_err()
-                                || writer_for_pong.flush().is_err()
-                            {
-                                break;
-                            }
+            let req = if let Some(first) = pending_first.take() {
+                first
+            } else {
+                match read_bounded_line(&mut reader, MAX_REQ_LINE_BYTES, None) {
+                    LineRead::Eof | LineRead::Error | LineRead::TooLong => break,
+                    LineRead::Timeout => continue,
+                    LineRead::Line(line) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
                         }
-                        HelperRequest::SetVoice { active } => {
-                            last_heartbeat = Instant::now();
-                            if let Some(stdin) = child_stdin.as_mut() {
-                                let byte = if active { b"S" } else { b"T" };
-                                if stdin.write_all(byte).is_err() || stdin.flush().is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        HelperRequest::Shutdown => break,
+                        let Ok(parsed) = serde_json::from_str::<HelperRequest>(trimmed) else {
+                            continue;
+                        };
+                        parsed
                     }
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(_) => break,
+            };
+            match req {
+                HelperRequest::Ping => {
+                    last_heartbeat = Instant::now();
+                    let pong = HelperEvent::Pong {
+                        version: HELPER_PROTOCOL_VERSION,
+                        keys_ready: keys_ready.load(Ordering::Relaxed),
+                        voice_ready: voice_ready.load(Ordering::Relaxed),
+                    };
+                    let text = serde_json::to_string(&pong).unwrap_or_default();
+                    if writeln!(writer_for_pong, "{text}").is_err()
+                        || writer_for_pong.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                HelperRequest::SetVoice { active } => {
+                    last_heartbeat = Instant::now();
+                    if let Some(stdin) = child_stdin.as_mut() {
+                        let byte = if active { b"S" } else { b"T" };
+                        if stdin.write_all(byte).is_err() || stdin.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+                HelperRequest::ReloadAudio => {
+                    last_heartbeat = Instant::now();
+                    let ev = execute_reload_audio_checked(&stream, last_reload);
+                    let text = serde_json::to_string(&ev).unwrap_or_default();
+                    if writeln!(writer_for_pong, "{text}").is_err()
+                        || writer_for_pong.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                HelperRequest::Shutdown => break,
             }
         }
 
@@ -425,9 +587,72 @@ mod daemon {
         let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o666));
 
         capture_log("helper started");
-        let mut last_session: Option<Instant> = None;
+        let capture_session_lock: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let last_audio_reload: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming().flatten() {
-            handle_client(stream, &mut last_session);
+            let Some(slot) = ConnSlot::try_acquire(&active_conns) else {
+                continue;
+            };
+            let cap_lock = Arc::clone(&capture_session_lock);
+            let reload_lock = Arc::clone(&last_audio_reload);
+            let _ = thread::spawn(move || {
+                let _slot = slot;
+                if !is_console_user_peer(&stream) {
+                    return;
+                }
+                let mut peek_reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                });
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                let first_req = match read_bounded_line(
+                    &mut peek_reader,
+                    MAX_REQ_LINE_BYTES,
+                    Some(deadline),
+                ) {
+                    LineRead::Line(line) => {
+                        match serde_json::from_str::<HelperRequest>(line.trim()) {
+                            Ok(req) => req,
+                            Err(_) => return,
+                        }
+                    }
+                    LineRead::Eof | LineRead::Timeout | LineRead::TooLong | LineRead::Error => {
+                        return;
+                    }
+                };
+                match first_req {
+                    HelperRequest::ReloadAudio => {
+                        handle_reload_audio(stream, &reload_lock);
+                    }
+                    HelperRequest::Ping => {
+                        let Ok(mut last_session) = cap_lock.try_lock() else {
+                            if let Ok(mut w) = stream.try_clone() {
+                                let _ = w.set_write_timeout(Some(Duration::from_millis(500)));
+                                let err = HelperEvent::Error {
+                                    stage: "busy".to_string(),
+                                    detail: "已有采集会话正在运行".to_string(),
+                                };
+                                let _ = writeln!(
+                                    w,
+                                    "{}",
+                                    serde_json::to_string(&err).unwrap_or_default()
+                                );
+                                let _ = w.flush();
+                            }
+                            return;
+                        };
+                        handle_client(
+                            stream,
+                            peek_reader,
+                            Some(HelperRequest::Ping),
+                            &mut last_session,
+                            &reload_lock,
+                        );
+                    }
+                    HelperRequest::SetVoice { .. } | HelperRequest::Shutdown => {}
+                }
+            });
         }
         let _ = fs::remove_file(sock_path);
         ExitCode::SUCCESS

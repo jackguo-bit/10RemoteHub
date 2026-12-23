@@ -32,7 +32,9 @@ export function accessHeading(level: AccessLevel): string {
 const RECEIVER_0416_0602 = [0x0416, 0x0602] as const;
 const RECEIVER_0416_0601 = [0x0416, 0x0601] as const;
 const FIBER0D_PAIR = [0x0416, 0x0300] as const;
+const FIBER0D_E8_PAIR = [0x0416, 0x0301] as const;
 const MSBC_PAIR = [0x2717, 0x32b8] as const;
+const MSBC_OLD_PAIR = [0x2717, 0x32ba] as const;
 
 // -- the four kinds of remote (v1/docs/REMOTE-TYPES.md) ---------------------------------
 
@@ -67,7 +69,9 @@ const KNOWN_KINDS: [readonly [number, number], RemoteKind][] = [
   [[0x620a, 0x0407], "standard_bt"],
   [[0x18d1, 0x9450], "partial_bt"],
   [FIBER0D_PAIR, "dongle_bt"],
+  [FIBER0D_E8_PAIR, "dongle_bt"],
   [MSBC_PAIR, "dongle_bt"],
+  [MSBC_OLD_PAIR, "dongle_bt"],
 ];
 
 export function remoteKindOf(
@@ -261,7 +265,10 @@ export function deviceMicLevel(dev: DetectedDevice): MicLevel {
   if (
     isBluetooth(dev.transport) &&
     !dev.id.startsWith("ble:") &&
-    (isPair(dev, FIBER0D_PAIR) || isPair(dev, MSBC_PAIR))
+    (isPair(dev, FIBER0D_PAIR) ||
+      isPair(dev, FIBER0D_E8_PAIR) ||
+      isPair(dev, MSBC_PAIR) ||
+      isPair(dev, MSBC_OLD_PAIR))
   ) {
     return "dongle";
   }

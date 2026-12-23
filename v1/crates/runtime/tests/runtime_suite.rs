@@ -4480,6 +4480,36 @@ fn receiver_voice_key_report_alone_drives_toggle_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn receiver_voice_key_hold_allows_rapid_repress_while_toggle_keeps_600ms_bounce_guard() {
+    // 1. Hold mode: 40 ms microswitch bounce is ignored; 150 ms re-press starts a new take.
+    let (mut hold_eng, hold_plat, hold_dir) = receiver_engine("hold-repress", RecordMode::Hold);
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_000, &hold_plat);
+    assert_eq!(cmd, Some(true));
+    hold_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceStart, 1_030, &hold_plat);
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(false), 1_500, &hold_plat);
+    assert_eq!(cmd, Some(false));
+    hold_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceEnd, 1_510, &hold_plat);
+
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_540, &hold_plat);
+    assert_eq!(cmd, None);
+
+    let (cmd, _) = hold_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_650, &hold_plat);
+    assert_eq!(cmd, Some(true));
+    let _ = std::fs::remove_dir_all(&hold_dir);
+
+    // 2. Toggle mode: 300 ms bounce after release is still suppressed by the 600 ms guard.
+    let (mut tog_eng, tog_plat, tog_dir) = receiver_engine("toggle-bounce", RecordMode::Toggle);
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_000, &tog_plat);
+    assert_eq!(cmd, Some(true));
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(false), 1_150, &tog_plat);
+    assert_eq!(cmd, None);
+    tog_eng.handle_source_event_from(RECEIVER, SourceEvent::VoiceStart, 1_170, &tog_plat);
+    let (cmd, _) = tog_eng.handle_source_event_from(RECEIVER, receiver_key(true), 1_450, &tog_plat);
+    assert_eq!(cmd, None);
+    let _ = std::fs::remove_dir_all(&tog_dir);
+}
+
 /// With 「按住说话」 that batch gives no audio while the key is held: say once what to change.
 #[test]
 fn hold_press_without_receiver_audio_hints_toggle_mode_once() {

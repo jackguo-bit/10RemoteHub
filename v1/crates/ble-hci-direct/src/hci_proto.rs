@@ -1032,7 +1032,8 @@ pub struct BleBondRecord {
 /// Bump when what a cached layout records changes. 1: `firmware` is the Software Revision String
 /// (0x2A28) like 0.3.x; caches without a version recorded the Firmware Revision String (0x2A26).
 /// 2: Battery Level (0x2A19) handles. 3: `cmd_props` (`0xFB` characteristic properties).
-pub const GATT_LAYOUT_VERSION: u8 = 3;
+/// 4: HID mSBC stream-command report 4 handle (`hid_msbc_cmd_handle`).
+pub const GATT_LAYOUT_VERSION: u8 = 4;
 
 /// Everything a reconnect needs from a remote's GATT database: handles only, no keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1055,6 +1056,13 @@ pub struct GattLayout {
     /// Write Command when a Feature report omits `Write Without Response` (`0x04`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmd_props: Option<u8>,
+    /// HID mSBC voice stream command: report 4 value handle and its characteristic properties.
+    /// Older Xiaomi remotes (`2717:32BA`) only power the microphone after the host writes the
+    /// 20-byte enable command here; newer ones stream on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hid_msbc_cmd_handle: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hid_msbc_cmd_props: Option<u8>,
     pub firmware: String,
     pub pnp_raw: Vec<u8>,
     /// ATV Voice (TX, RX, CTL) value handles and the RX / CTL CCCDs.

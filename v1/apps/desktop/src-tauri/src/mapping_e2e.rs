@@ -322,10 +322,7 @@ pub(super) fn dispatch(app: &AppHandle, cmd: &str, payload: Value) -> CliIpcResp
     drop(session);
     emit_notifications(app, notes);
     if cmd == "mapping_state" {
-        response["hud_visible"] = json!(
-            app.get_webview_window("hud")
-                .and_then(|w| w.is_visible().ok())
-        );
+        response["hud_visible"] = json!(super::is_hud_visible(app));
     }
     if quit {
         let app_handle = app.clone();

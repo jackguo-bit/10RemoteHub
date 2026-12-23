@@ -11,26 +11,85 @@
 set -euo pipefail
 export COPYFILE_DISABLE=1
 
-PKG_VERSION="1.1.3"
+PKG_VERSION="1.1.4"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 V1_DIR="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 REPO_ROOT="$(cd "${V1_DIR}/.." && pwd)"
 OUT_DIR="${1:-${V1_DIR}/dist-pkg}"
 TARGET_ARCH="${2:-arm64}"
 
-# Auto-detect the local "10RemoteHub" code-signing certificate (same identity used by V0.3.2)
-# so macOS TCC preserves Accessibility & Input Monitoring grants across upgrades.
-# Falls back cleanly to ad-hoc "-" on CI machines without a local certificate.
+# Auto-detect signing identities:
+#   1. Prefer an installed Apple "Developer ID Application: ..." certificate (with Hardened Runtime
+#      + secure timestamp, required for Apple Notarization) unless PREFER_SELF_SIGNED=1.
+#   2. Fall back to the local self-signed "10RemoteHub" certificate (preserves macOS TCC grants).
+#   3. Fall back cleanly to ad-hoc "-" on CI machines without any local certificate.
 if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
-  DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"10RemoteHub"/{print $2; exit}' || true)"
-  if [[ -n "${DETECTED_ID}" ]]; then
-    CODESIGN_IDENTITY="${DETECTED_ID}"
-    echo "Using local codesign identity: ${CODESIGN_IDENTITY}"
+  if [[ "${PREFER_SELF_SIGNED:-0}" != "1" ]]; then
+    DEV_APP_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"Developer ID Application:/{print $2; exit}' || true)"
   else
-    CODESIGN_IDENTITY="-"
-    echo "No local '10RemoteHub' signing certificate found; falling back to ad-hoc signing (-)"
+    DEV_APP_ID=""
+  fi
+  if [[ -n "${DEV_APP_ID}" ]]; then
+    CODESIGN_IDENTITY="${DEV_APP_ID}"
+    echo "Using Apple Developer ID Application identity: ${CODESIGN_IDENTITY}"
+  else
+    DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"10RemoteHub"/{print $2; exit}' || true)"
+    if [[ -n "${DETECTED_ID}" ]]; then
+      CODESIGN_IDENTITY="${DETECTED_ID}"
+      echo "Using local codesign identity: ${CODESIGN_IDENTITY}"
+    else
+      CODESIGN_IDENTITY="-"
+      echo "No local signing certificate found; falling back to ad-hoc signing (-)"
+    fi
   fi
 fi
+
+# Note: "Developer ID Installer:" does NOT appear under `-p codesigning`; query the general list.
+if [[ -z "${PKG_SIGN_IDENTITY:-}" && "${PREFER_SELF_SIGNED:-0}" != "1" ]]; then
+  PKG_SIGN_IDENTITY="$(security find-identity -v 2>/dev/null | awk -F'"' '/"Developer ID Installer:/{print $2; exit}' || true)"
+fi
+
+IS_DEVELOPER_ID=0
+if [[ "${CODESIGN_IDENTITY}" == "Developer ID Application:"* ]]; then
+  IS_DEVELOPER_ID=1
+elif [[ -n "${CODESIGN_IDENTITY}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
+  RESOLVED_APP_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -F "${CODESIGN_IDENTITY}" | awk -F'"' '/"Developer ID Application:/{print $2; exit}' || true)"
+  if [[ -n "${RESOLVED_APP_ID}" ]]; then
+    IS_DEVELOPER_ID=1
+  fi
+fi
+
+PKG_IS_DEVELOPER_ID=0
+if [[ "${PKG_SIGN_IDENTITY:-}" == "Developer ID Installer:"* ]]; then
+  PKG_IS_DEVELOPER_ID=1
+elif [[ -n "${PKG_SIGN_IDENTITY:-}" ]]; then
+  RESOLVED_PKG_ID="$(security find-identity -v 2>/dev/null | grep -F "${PKG_SIGN_IDENTITY}" | awk -F'"' '/"Developer ID Installer:/{print $2; exit}' || true)"
+  if [[ -n "${RESOLVED_PKG_ID}" ]]; then
+    PKG_IS_DEVELOPER_ID=1
+  fi
+fi
+
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  if [[ "${IS_DEVELOPER_ID}" -ne 1 ]]; then
+    echo "ERROR: NOTARY_PROFILE is set but CODESIGN_IDENTITY ('${CODESIGN_IDENTITY}') is not a valid 'Developer ID Application' certificate" >&2
+    exit 1
+  fi
+  if [[ "${PKG_IS_DEVELOPER_ID}" -ne 1 ]]; then
+    echo "ERROR: NOTARY_PROFILE is set but PKG_SIGN_IDENTITY ('${PKG_SIGN_IDENTITY:-}') is not a valid 'Developer ID Installer' certificate" >&2
+    exit 1
+  fi
+fi
+ENTITLEMENTS_PLIST="${SCRIPT_DIR}/entitlements.plist"
+
+sign_binary() {
+  local target="$1"
+  shift
+  if [[ "${IS_DEVELOPER_ID}" -eq 1 ]]; then
+    codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "$@" "${target}"
+  else
+    codesign --force --sign "${CODESIGN_IDENTITY:--}" "$@" "${target}"
+  fi
+}
 
 case "${TARGET_ARCH}" in
   arm64|aarch64)
@@ -52,9 +111,11 @@ esac
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-APP_BUNDLE="${V1_DIR}/apps/desktop/src-tauri/target/${RUST_TARGET}/release/bundle/macos/10RemoteHub.app"
-HELPER_BIN="${V1_DIR}/target/${RUST_TARGET}/release/remotehub-mac-helper"
-CLI_BIN="${V1_DIR}/target/${RUST_TARGET}/release/10remotehub-cli"
+TAURI_TARGET_DIR="${CARGO_TARGET_DIR:-${V1_DIR}/apps/desktop/src-tauri/target}"
+WORKSPACE_TARGET_DIR="${CARGO_TARGET_DIR:-${V1_DIR}/target}"
+APP_BUNDLE="${TAURI_TARGET_DIR}/${RUST_TARGET}/release/bundle/macos/10RemoteHub.app"
+HELPER_BIN="${WORKSPACE_TARGET_DIR}/${RUST_TARGET}/release/remotehub-mac-helper"
+CLI_BIN="${WORKSPACE_TARGET_DIR}/${RUST_TARGET}/release/10remotehub-cli"
 
 AUDIO_SRC="${REPO_ROOT}/desktop/native/macos-audio/RemoteHubAudio.c"
 LOOPBACK_SRC="${REPO_ROOT}/desktop/native/loopback.c"
@@ -110,9 +171,13 @@ cp "${HELPER_BIN}" "${MACOS_BIN_DIR}/"
 cp "${CLI_BIN}" "${MACOS_BIN_DIR}/"
 # Sign nested executables first, then seal the outer bundle with stable identifier `org.remotehub.desktop`
 # so macOS TCC binds Accessibility & Input Monitoring grants to the certificate + bundle ID.
-codesign --force --sign "${CODESIGN_IDENTITY}" "${MACOS_BIN_DIR}/remotehub-mac-helper"
-codesign --force --sign "${CODESIGN_IDENTITY}" "${MACOS_BIN_DIR}/10remotehub-cli"
-codesign --force --sign "${CODESIGN_IDENTITY}" --identifier "org.remotehub.desktop" "${WORK_DIR}/root/Applications/10RemoteHub.app"
+sign_binary "${MACOS_BIN_DIR}/remotehub-mac-helper"
+sign_binary "${MACOS_BIN_DIR}/10remotehub-cli"
+if [[ "${IS_DEVELOPER_ID}" -eq 1 && -f "${ENTITLEMENTS_PLIST}" ]]; then
+  sign_binary "${WORK_DIR}/root/Applications/10RemoteHub.app" --identifier "org.remotehub.desktop" --entitlements "${ENTITLEMENTS_PLIST}"
+else
+  sign_binary "${WORK_DIR}/root/Applications/10RemoteHub.app" --identifier "org.remotehub.desktop"
+fi
 codesign --verify --deep --strict "${WORK_DIR}/root/Applications/10RemoteHub.app"
 
 # 2. Build proven CoreAudio AudioServerPlugIn virtual mic from RemoteHubAudio.c + loopback.c
@@ -133,7 +198,7 @@ clang -std=c11 -O2 -fblocks -bundle \
   -framework CoreAudio -framework CoreFoundation \
   -o "${DRIVER_BUNDLE}/Contents/MacOS/RemoteHubAudio" \
   "${AUDIO_SRC}" "${LOOPBACK_SRC}"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "${DRIVER_BUNDLE}"
+sign_binary "${DRIVER_BUNDLE}"
 
 # 3. Build & bundle privileged macOS USB 0416:0602 collector (remotehub-mac-helper + Capture.c + libusb)
 HELPER_DIR="${WORK_DIR}/root/Library/PrivilegedHelperTools/10RemoteHub"
@@ -151,9 +216,9 @@ clang -std=c11 -O2 -arch "${CLANG_ARCH}" -mmacosx-version-min=12.0 \
   -o "${HELPER_DIR}/device-capture"
 install_name_tool -change "${LIBUSB_DYLIB}" "@loader_path/libusb-1.0.dylib" "${HELPER_DIR}/device-capture" 2>/dev/null || true
 chmod 0755 "${HELPER_DIR}/remotehub-mac-helper" "${HELPER_DIR}/device-capture"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "${HELPER_DIR}/libusb-1.0.dylib"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "${HELPER_DIR}/device-capture"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "${HELPER_DIR}/remotehub-mac-helper"
+sign_binary "${HELPER_DIR}/libusb-1.0.dylib"
+sign_binary "${HELPER_DIR}/device-capture"
+sign_binary "${HELPER_DIR}/remotehub-mac-helper"
 
 cat > "${WORK_DIR}/root/Library/LaunchDaemons/org.remotehub.mac-helper.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -246,7 +311,13 @@ driver_fingerprint() {
 AFTER="$(driver_fingerprint "$DRIVER" 2>/dev/null || echo unknown)"
 BEFORE="$(cat /private/tmp/.remotehub-audio-before 2>/dev/null || echo unknown)"
 rm -f /private/tmp/.remotehub-audio-before
-if [ "$AFTER" != "$BEFORE" ]; then
+# Issue #33: also reload coreaudiod when RemoteHubAudio.driver is unchanged on disk yet
+# "10RemoteHub Microphone" failed to register in CoreAudio (e.g. macOS 15 cold-boot AMFI race).
+MIC_REGISTERED=0
+if system_profiler SPAudioDataType 2>/dev/null | grep -Fq "10RemoteHub Microphone"; then
+  MIC_REGISTERED=1
+fi
+if [ "$AFTER" != "$BEFORE" ] || [ "$MIC_REGISTERED" -eq 0 ]; then
   killall coreaudiod >/dev/null 2>&1 || true
 fi
 exit 0
@@ -258,12 +329,34 @@ xattr -cr "${WORK_DIR}/root" 2>/dev/null || true
 export COPYFILE_DISABLE=1
 
 PKG_OUT="${OUT_DIR}/10RemoteHub-${PKG_VERSION}-macos-${PKG_ARCH}-Setup.pkg"
-pkgbuild \
-  --root "${WORK_DIR}/root" \
-  --scripts "${WORK_DIR}/scripts" \
-  --identifier "org.remotehub.desktop.setup" \
-  --version "${PKG_VERSION}" \
-  --install-location "/" \
-  "${PKG_OUT}"
+PKGBUILD_ARGS=(
+  --root "${WORK_DIR}/root"
+  --scripts "${WORK_DIR}/scripts"
+  --identifier "org.remotehub.desktop.setup"
+  --version "${PKG_VERSION}"
+  --install-location "/"
+)
+if [[ -n "${PKG_SIGN_IDENTITY:-}" ]]; then
+  echo "Signing installer package with: ${PKG_SIGN_IDENTITY}"
+  PKGBUILD_ARGS+=(--sign "${PKG_SIGN_IDENTITY}" --timestamp)
+fi
+pkgbuild "${PKGBUILD_ARGS[@]}" "${PKG_OUT}"
+
+# Optional Apple Notarization + Stapling (set NOTARY_PROFILE=<keychain-profile> once Apple Developer ID is active).
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  APP_SIG_INFO="$(codesign -dvv "${WORK_DIR}/root/Applications/10RemoteHub.app" 2>&1 || true)"
+  if ! grep -Fq "Authority=Developer ID Application:" <<<"${APP_SIG_INFO}" \
+    || ! grep -Eq "flags=.*runtime" <<<"${APP_SIG_INFO}" \
+    || ! grep -Fq "Timestamp=" <<<"${APP_SIG_INFO}"; then
+    echo "ERROR: Signed app failed Developer ID + Hardened Runtime + Timestamp preflight before notarization:" >&2
+    echo "${APP_SIG_INFO}" >&2
+    exit 1
+  fi
+  echo "Submitting ${PKG_OUT} to Apple Notary Service (profile: ${NOTARY_PROFILE})..."
+  xcrun notarytool submit "${PKG_OUT}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  xcrun stapler staple "${PKG_OUT}"
+  xcrun stapler validate "${PKG_OUT}"
+  spctl -a -vv -t install "${PKG_OUT}"
+fi
 
 echo "Built unified installer: ${PKG_OUT}"

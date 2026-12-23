@@ -120,6 +120,12 @@ struct LiveRuntime {
     win_hid: Mutex<Option<Arc<remotehub_hal_windows::WinRawInputReader>>>,
     #[cfg(target_os = "linux")]
     linux_hid: Mutex<Option<Arc<remotehub_hal_linux::LinuxEvdevReader>>>,
+    /// Native OS floating HUD (`NSPanel` on macOS, Win32 layered + GDI+ on Windows) for the 6
+    /// high-frequency overlays so low-memory mode can destroy all WebViews with zero HUD lag.
+    #[cfg(target_os = "macos")]
+    native_hud: Mutex<Option<remotehub_hal_macos::MacNativeHud>>,
+    #[cfg(target_os = "windows")]
+    native_hud: Mutex<Option<remotehub_hal_windows::WinNativeHud>>,
     voice_dispatch_gate: Arc<Mutex<u64>>,
     stop_flag: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
@@ -136,6 +142,9 @@ struct LiveRuntime {
     /// Monotonic generation guarding the HUD idle-release timer so rapid voice/HUD reuse cancels
     /// any pending WebView destruction.
     hud_idle_gen: Arc<AtomicU64>,
+    /// True while a 30 s idle-release timer is already counting down for the hidden WebView HUD so
+    /// high-frequency native HUD updates (e.g. voice level) do not spawn extra timers or reset it.
+    hud_idle_scheduled: Arc<AtomicBool>,
     epoch: Instant,
 }
 
@@ -857,10 +866,18 @@ fn active_hid_connections(lib: &RemoteLibrary) -> Vec<remotehub_core::model::Con
 #[derive(Default)]
 struct HudLayoutState {
     kind: &'static str,
+    /// `true` only while the active HUD is rendered by the Tauri WebView (`CheatSheet` on
+    /// macOS/Windows, or any HUD on Linux). Used by idle-reaper / low-memory release so native
+    /// HUDs never pin an unused WebView in memory.
+    webview_active: bool,
     anchor: remotehub_runtime::InputAnchor,
     prefs: Option<serde_json::Value>,
+    options: remotehub_runtime::NativeHudOptions,
     sizes: std::collections::HashMap<&'static str, (f64, f64)>,
+    native_pos: Option<(f64, f64, f64)>,
+    native_size: Option<(f64, f64)>,
     config_dir: Option<PathBuf>,
+    generation: u64,
 }
 
 fn hud_layout_state() -> &'static Mutex<HudLayoutState> {
@@ -906,9 +923,12 @@ fn default_hud_size(kind: &str) -> (f64, f64) {
     }
 }
 
-/// Logical work area (`[x, y, w, h]`, menu bar / Dock excluded) of the screen holding the
-/// input anchor, else the mouse pointer, else the primary screen.
-fn hud_work_area(app: &AppHandle, anchor: &remotehub_runtime::InputAnchor) -> Option<[f64; 4]> {
+/// Logical work area (`[x, y, w, h]`, menu bar / Dock excluded) and display scale factor of the
+/// screen holding the input anchor, else the mouse pointer, else the primary screen.
+fn hud_work_area_with_scale(
+    app: &AppHandle,
+    anchor: &remotehub_runtime::InputAnchor,
+) -> Option<([f64; 4], f64)> {
     let monitors = app.available_monitors().ok()?;
     let logical = |m: &tauri::Monitor| {
         let sf = m.scale_factor();
@@ -919,12 +939,15 @@ fn hud_work_area(app: &AppHandle, anchor: &remotehub_runtime::InputAnchor) -> Op
     let work = |m: &tauri::Monitor| {
         let sf = m.scale_factor();
         let wa = m.work_area();
-        [
-            wa.position.x as f64 / sf,
-            wa.position.y as f64 / sf,
-            wa.size.width as f64 / sf,
-            wa.size.height as f64 / sf,
-        ]
+        (
+            [
+                wa.position.x as f64 / sf,
+                wa.position.y as f64 / sf,
+                wa.size.width as f64 / sf,
+                wa.size.height as f64 / sf,
+            ],
+            sf,
+        )
     };
     let contains = |r: [f64; 4], x: f64, y: f64| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3];
     if let Some(r) = anchor.caret.or(anchor.field).or(anchor.window) {
@@ -949,24 +972,118 @@ fn hud_work_area(app: &AppHandle, anchor: &remotehub_runtime::InputAnchor) -> Op
     app.primary_monitor().ok().flatten().map(|m| work(&m))
 }
 
-/// Size and place the HUD; returns the chosen top-left point (logical) when a screen was found.
-fn place_hud(app: &AppHandle, hud: &tauri::WebviewWindow, st: &HudLayoutState) -> Option<(f64, f64)> {
-    let (w, h) = st.sizes.get(st.kind).copied().unwrap_or_else(|| default_hud_size(st.kind));
+fn hud_work_area(app: &AppHandle, anchor: &remotehub_runtime::InputAnchor) -> Option<[f64; 4]> {
+    hud_work_area_with_scale(app, anchor).map(|(area, _)| area)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn os_is_dark_mode() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        remotehub_hal_macos::macos_is_dark_mode()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        remotehub_hal_windows::windows_is_dark_mode()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn hide_native_hud(rt: &LiveRuntime) {
+    if let Some(hud) = rt.native_hud.lock_ok().as_ref() {
+        hud.hide();
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn hide_native_hud(_rt: &LiveRuntime) {}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn show_native_hud(
+    rt: &LiveRuntime,
+    model: &remotehub_runtime::NativeHudModel,
+    x: f64,
+    y: f64,
+    _scale: f64,
+) {
+    if let Some(hud) = rt.native_hud.lock_ok().as_ref() {
+        #[cfg(target_os = "macos")]
+        hud.show(model, x, y);
+        #[cfg(target_os = "windows")]
+        hud.show(model, x, y, _scale);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn compute_native_hud_pos(
+    app: &AppHandle,
+    kind: &str,
+    width: f64,
+    height: f64,
+    anchor: &remotehub_runtime::InputAnchor,
+    prefs: Option<&serde_json::Value>,
+) -> (f64, f64, f64, Option<(f64, f64)>) {
+    if let Some((area, scale)) = hud_work_area_with_scale(app, anchor) {
+        let (position, fallback) = remotehub_runtime::overlays::hud_placement_with(kind, prefs);
+        let (x, y) = remotehub_runtime::overlays::hud_position(
+            area,
+            width,
+            height,
+            position,
+            fallback,
+            anchor.field,
+            anchor.caret,
+        );
+        (x, y, scale, Some((x, y)))
+    } else {
+        (200.0, 120.0, 1.0, None)
+    }
+}
+
+#[cfg(feature = "mapping-e2e")]
+pub(crate) fn is_hud_visible(app: &AppHandle) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let rt = app.state::<LiveRuntime>();
+        if rt
+            .native_hud
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|h| h.is_visible())
+        {
+            return true;
+        }
+    }
+    app.get_webview_window("hud")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+/// Size and place the HUD without holding `hud_layout_state()` (avoids deadlocking with main-thread
+/// `cursor_position()` dispatch). Returns the chosen top-left point (logical) when a screen was found.
+fn place_hud_unlocked(
+    app: &AppHandle,
+    hud: &tauri::WebviewWindow,
+    kind: &str,
+    size: (f64, f64),
+    anchor: &remotehub_runtime::InputAnchor,
+    prefs: Option<&serde_json::Value>,
+) -> Option<(f64, f64)> {
+    let (w, h) = size;
     let _ = hud.set_size(LogicalSize::new(w, h));
-    let Some(area) = hud_work_area(app, &st.anchor) else {
+    let Some(area) = hud_work_area(app, anchor) else {
         let _ = hud.center();
         return None;
     };
-    let (position, fallback) =
-        remotehub_runtime::overlays::hud_placement_with(st.kind, st.prefs.as_ref());
+    let (position, fallback) = remotehub_runtime::overlays::hud_placement_with(kind, prefs);
     let (x, y) = remotehub_runtime::overlays::hud_position(
         area,
         w,
         h,
         position,
         fallback,
-        st.anchor.field,
-        st.anchor.caret,
+        anchor.field,
+        anchor.caret,
     );
     let _ = hud.set_position(tauri::LogicalPosition::new(x, y));
     Some((x, y))
@@ -1062,10 +1179,18 @@ fn ensure_hud_window_on_main(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     }
 }
 
-fn schedule_hud_idle_release(app: &AppHandle, idle_gen: u64) {
-    let rt = app.state::<LiveRuntime>();
+fn schedule_hud_idle_release_if_needed(app: &AppHandle, rt: &LiveRuntime, reset_timer: bool) {
+    if !should_release_webview_on_close(rt) {
+        return;
+    }
+    let already = rt.hud_idle_scheduled.swap(true, Ordering::SeqCst);
+    if already && !reset_timer {
+        return;
+    }
+    let idle_gen = rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let stop_flag = Arc::clone(&rt.stop_flag);
     let hud_idle_gen = Arc::clone(&rt.hud_idle_gen);
+    let hud_idle_scheduled = Arc::clone(&rt.hud_idle_scheduled);
     let app_bg = app.clone();
     let _ = thread::Builder::new()
         .name("remotehub-hud-idle-reaper".to_string())
@@ -1086,15 +1211,21 @@ fn schedule_hud_idle_release(app: &AppHandle, idle_gen: u64) {
             }
             let rt_now = app_bg.state::<LiveRuntime>();
             if !should_release_webview_on_close(&rt_now) {
+                hud_idle_scheduled.store(false, Ordering::SeqCst);
                 return;
             }
             let app_inner = app_bg.clone();
+            let scheduled_main = Arc::clone(&hud_idle_scheduled);
+            let gen_main = Arc::clone(&hud_idle_gen);
             let _ = app_bg.run_on_main_thread(move || {
-                let st = hud_layout_state().lock_ok();
-                if !st.kind.is_empty() {
+                if gen_main.load(Ordering::SeqCst) != idle_gen {
                     return;
                 }
-                drop(st);
+                scheduled_main.store(false, Ordering::SeqCst);
+                let webview_active = hud_layout_state().lock_ok().webview_active;
+                if webview_active {
+                    return;
+                }
                 if let Some(hud) = app_inner.get_webview_window("hud") {
                     let _ = hud.destroy();
                 }
@@ -1103,12 +1234,14 @@ fn schedule_hud_idle_release(app: &AppHandle, idle_gen: u64) {
 }
 
 fn release_idle_hud_now(app: &AppHandle) {
+    let rt = app.state::<LiveRuntime>();
+    rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst);
+    rt.hud_idle_scheduled.store(false, Ordering::SeqCst);
     post_to_main_thread(app, |app_h| {
-        let st = hud_layout_state().lock_ok();
-        if !st.kind.is_empty() {
+        let webview_active = hud_layout_state().lock_ok().webview_active;
+        if webview_active {
             return;
         }
-        drop(st);
         if let Some(hud) = app_h.get_webview_window("hud") {
             let _ = hud.destroy();
         }
@@ -1119,48 +1252,149 @@ fn sync_hud_window(app: &AppHandle, snap: &HudSnapshot) {
     let kind = hud_kind(snap);
     let rt = app.state::<LiveRuntime>();
     if kind.is_empty() {
-        {
+        let was_webview = {
             let mut st = hud_layout_state().lock_ok();
+            let prev = st.webview_active;
             st.kind = "";
-        }
+            st.webview_active = false;
+            st.native_pos = None;
+            st.native_size = None;
+            st.generation = st.generation.wrapping_add(1);
+            prev
+        };
+        hide_native_hud(&rt);
         if let Some(hud) = app.get_webview_window("hud") {
-            let _ = hud.hide();
-            if should_release_webview_on_close(&rt) {
-                let idle_gen = rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                schedule_hud_idle_release(app, idle_gen);
+            if was_webview || hud.is_visible().unwrap_or(false) {
+                let _ = hud.hide();
             }
+            schedule_hud_idle_release_if_needed(app, &rt, was_webview);
         }
         return;
     }
 
-    // Cancel any pending HUD idle destroy because the HUD is active again.
-    rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst);
+    // Native OS HUD path on macOS / Windows for the 6 high-frequency overlays: instant (<10 ms),
+    // zero WebView allocation, works seamlessly while low-memory mode has destroyed all WebViews.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if remotehub_runtime::hud_uses_native(snap) {
+        let (kind_changed, was_webview) = {
+            let st = hud_layout_state().lock_ok();
+            (st.kind != kind || st.webview_active, st.webview_active)
+        };
+        if let Some(hud) = app.get_webview_window("hud") {
+            if was_webview || hud.is_visible().unwrap_or(false) {
+                let _ = hud.hide();
+            }
+            // Start a single 30 s idle reaper once; never reset/respawn on subsequent voice ticks.
+            schedule_hud_idle_release_if_needed(app, &rt, was_webview);
+        }
+        let fresh_anchor = kind_changed.then(|| rt.platform.focused_input_anchor());
 
-    let already_open_same_kind = {
+        // Copy inputs & drop `hud_layout_state()` BEFORE querying `cursor_position()` / monitors so
+        // this notification thread can never AB-BA deadlock with main-thread HUD lifecycle closures.
+        let (model, cached_pos, anchor, prefs, config_dir, state_gen) = {
+            let mut st = hud_layout_state().lock_ok();
+            if let Ok(eng) = rt.engine.try_lock() {
+                st.prefs = eng.library.settings.get("input_overlays").cloned();
+                st.config_dir = Some(eng.config_dir.clone());
+                let en = is_english_ui(&rt, &eng.library);
+                st.options = remotehub_runtime::NativeHudOptions::from_settings(
+                    &eng.library.settings,
+                    en,
+                    os_is_dark_mode(),
+                );
+            }
+            if kind_changed {
+                st.kind = kind;
+                st.webview_active = false;
+                if let Some(a) = fresh_anchor {
+                    st.anchor = a;
+                }
+                st.native_pos = None;
+                st.native_size = None;
+                st.generation = st.generation.wrapping_add(1);
+            }
+            let Some(model) = remotehub_runtime::NativeHudModel::from_snapshot(snap, &st.options)
+            else {
+                return;
+            };
+            let cached_pos = if st.native_size == Some((model.width, model.height)) {
+                st.native_pos
+            } else {
+                None
+            };
+            (
+                model,
+                cached_pos,
+                st.anchor,
+                st.prefs.clone(),
+                st.config_dir.clone(),
+                st.generation,
+            )
+        };
+
+        let (x, y, scale, placed) = if let Some((px, py, ps)) = cached_pos {
+            (px, py, ps, Some((px, py)))
+        } else {
+            let res = compute_native_hud_pos(
+                app,
+                kind,
+                model.width,
+                model.height,
+                &anchor,
+                prefs.as_ref(),
+            );
+            let mut st = hud_layout_state().lock_ok();
+            if st.generation == state_gen && !st.webview_active && st.kind == kind {
+                st.native_pos = Some((res.0, res.1, res.2));
+                st.native_size = Some((model.width, model.height));
+            }
+            res
+        };
+        if kind_changed && matches!(kind, "nine_key" | "voice_status") {
+            if let Some(dir) = config_dir {
+                log_hud_placement(dir, kind, anchor, placed);
+            }
+        }
+        show_native_hud(&rt, &model, x, y, scale);
+        return;
+    }
+
+    // WebView HUD path (`CheatSheet` on macOS/Windows, or all overlays on Linux).
+    hide_native_hud(&rt);
+    // Cancel any pending HUD idle destroy because the WebView HUD is active again.
+    rt.hud_idle_gen.fetch_add(1, Ordering::SeqCst);
+    rt.hud_idle_scheduled.store(false, Ordering::SeqCst);
+
+    let fresh_anchor = rt.platform.focused_input_anchor();
+    let webview_plan = {
         let mut st = hud_layout_state().lock_ok();
-        if st.kind == kind && app.get_webview_window("hud").is_some() {
-            true
+        if st.kind == kind && st.webview_active && app.get_webview_window("hud").is_some() {
+            None
         } else {
             st.kind = kind;
+            st.webview_active = true;
+            st.native_pos = None;
+            st.native_size = None;
+            st.generation = st.generation.wrapping_add(1);
             // try_lock: never wait on the engine from a notification path.
             if let Ok(eng) = rt.engine.try_lock() {
                 st.prefs = eng.library.settings.get("input_overlays").cloned();
                 st.config_dir = Some(eng.config_dir.clone());
             }
-            st.anchor = rt.platform.focused_input_anchor();
-            false
+            st.anchor = fresh_anchor;
+            let size = st.sizes.get(kind).copied().unwrap_or_else(|| default_hud_size(kind));
+            Some((size, st.anchor, st.prefs.clone(), st.config_dir.clone(), st.generation))
         }
     };
-    if already_open_same_kind {
+    let Some((size, anchor, prefs, config_dir, expected_gen)) = webview_plan else {
         return;
-    }
+    };
 
     if let Some(hud) = app.get_webview_window("hud") {
-        let st = hud_layout_state().lock_ok();
-        let placed = place_hud(app, &hud, &st);
+        let placed = place_hud_unlocked(app, &hud, kind, size, &anchor, prefs.as_ref());
         if matches!(kind, "nine_key" | "voice_status") {
-            if let Some(dir) = st.config_dir.clone() {
-                log_hud_placement(dir, kind, st.anchor, placed);
+            if let Some(dir) = config_dir {
+                log_hud_placement(dir, kind, anchor, placed);
             }
         }
         let _ = hud.set_always_on_top(true);
@@ -1172,29 +1406,33 @@ fn sync_hud_window(app: &AppHandle, snap: &HudSnapshot) {
 
     // Lazy-create HUD window on the main event loop when first needed.
     post_to_main_thread(app, move |app_h| {
-        let st = hud_layout_state().lock_ok();
-        if st.kind.is_empty() {
+        let active_ok = {
+            let st = hud_layout_state().lock_ok();
+            st.webview_active && st.kind == kind && st.generation == expected_gen
+        };
+        if !active_ok {
             return;
         }
-        let active_kind = st.kind;
-        let anchor = st.anchor;
-        let config_dir = st.config_dir.clone();
-        drop(st);
         let Some(hud) = ensure_hud_window_on_main(&app_h) else {
             return;
         };
-        let st = hud_layout_state().lock_ok();
-        if st.kind != active_kind {
-            return;
-        }
-        let placed = place_hud(&app_h, &hud, &st);
-        if matches!(active_kind, "nine_key" | "voice_status") {
-            if let Some(dir) = config_dir {
-                log_hud_placement(dir, active_kind, anchor, placed);
+        let layout_copy = {
+            let st = hud_layout_state().lock_ok();
+            if !st.webview_active || st.kind != kind || st.generation != expected_gen {
+                return;
+            }
+            let sz = st.sizes.get(kind).copied().unwrap_or_else(|| default_hud_size(kind));
+            (sz, st.anchor, st.prefs.clone(), st.config_dir.clone())
+        };
+        let (sz, anc, prf, dir_opt) = layout_copy;
+        let placed = place_hud_unlocked(&app_h, &hud, kind, sz, &anc, prf.as_ref());
+        if matches!(kind, "nine_key" | "voice_status") {
+            if let Some(dir) = dir_opt {
+                log_hud_placement(dir, kind, anc, placed);
             }
         }
         let _ = hud.set_always_on_top(true);
-        let _ = hud.set_ignore_cursor_events(active_kind != "grid");
+        let _ = hud.set_ignore_cursor_events(kind != "grid");
         let _ = hud.show();
     });
 }
@@ -1494,14 +1732,21 @@ fn hud_report_size(app: AppHandle, kind: String, width: f64, height: f64) {
         return;
     }
     let size = (width.min(900.0).ceil(), height.min(760.0).ceil());
-    let mut st = hud_layout_state().lock_ok();
-    if st.sizes.get(kind) == Some(&size) {
-        return;
-    }
-    st.sizes.insert(kind, size);
-    if st.kind == kind {
+    let place_params = {
+        let mut st = hud_layout_state().lock_ok();
+        if st.sizes.get(kind) == Some(&size) {
+            return;
+        }
+        st.sizes.insert(kind, size);
+        if st.webview_active && st.kind == kind {
+            Some((st.anchor, st.prefs.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((anchor, prefs)) = place_params {
         if let Some(hud) = app.get_webview_window("hud") {
-            let _ = place_hud(&app, &hud, &st);
+            let _ = place_hud_unlocked(&app, &hud, kind, size, &anchor, prefs.as_ref());
         }
     }
 }
@@ -1694,9 +1939,9 @@ fn release_webview_memory_now(app: &AppHandle) -> bool {
         }
         {
             let st = hud_layout_state().lock_ok();
-            let hud_hidden = st.kind.is_empty();
+            let webview_hud_hidden = !st.webview_active;
             drop(st);
-            if hud_hidden {
+            if webview_hud_hidden {
                 if let Some(hud) = app_h.get_webview_window("hud") {
                     let _ = hud.destroy();
                 }
@@ -2976,9 +3221,98 @@ fn test_action(
     res
 }
 
-#[tauri::command(async)]
-fn export_remote_backup_json(
-    state: State<'_, LiveRuntime>,
+const LAST_BACKUP_DIR_FILE: &str = "last_backup_dir.txt";
+const MAX_IMPORT_BACKUP_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportedBackupResult {
+    path: String,
+    directory: String,
+    file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PickedBackupFile {
+    path: String,
+    file_name: String,
+    content: String,
+}
+
+fn ensure_json_extension(mut path: PathBuf) -> PathBuf {
+    let has_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| !e.trim().is_empty());
+    if !has_ext {
+        path.set_extension("json");
+    }
+    path
+}
+
+/// Resolve the final save path from the OS dialog without silently overwriting an unconfirmed file.
+/// macOS `NSSavePanel` (`UTTypeJSON`) and Windows `IFileSaveDialog` (`SetDefaultExtension("json")`)
+/// already append `.json` before prompting for overwrite confirmation. If another platform (e.g.
+/// Linux `zenity`/`kdialog`) returns a path without an extension and appending `.json` collides
+/// with an existing file the user never confirmed overwriting, refuse instead of clobbering it.
+fn resolve_safe_save_path(raw_path: PathBuf) -> Result<PathBuf, String> {
+    let resolved = ensure_json_extension(raw_path.clone());
+    if resolved != raw_path && resolved.exists() {
+        return Err(format!(
+            "目标文件「{}」已存在（保存对话框未确认覆盖该文件）。请在保存框中显式包含 .json 后缀或改用其他文件名。",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn load_remembered_backup_dir(config_dir: &std::path::Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(config_dir.join(LAST_BACKUP_DIR_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    candidate.is_dir().then_some(candidate)
+}
+
+fn remember_backup_dir(config_dir: &std::path::Path, file_path: &std::path::Path) {
+    let Some(dir) = file_path.parent().filter(|p| p.is_dir()) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(config_dir);
+    let _ = std::fs::write(
+        config_dir.join(LAST_BACKUP_DIR_FILE),
+        dir.to_string_lossy().as_bytes(),
+    );
+}
+
+fn resolve_backup_initial_dir(
+    config_dir: &std::path::Path,
+    fallbacks: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(saved) = load_remembered_backup_dir(config_dir) {
+        return Some(saved);
+    }
+    fallbacks.iter().find(|d| d.is_dir()).cloned()
+}
+
+fn fallback_backup_dirs(app: &AppHandle, config_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = app.path().document_dir() {
+        dirs.push(d);
+    }
+    if let Ok(d) = app.path().desktop_dir() {
+        dirs.push(d);
+    }
+    if let Ok(d) = app.path().download_dir() {
+        dirs.push(d);
+    }
+    dirs.push(config_dir.join("backups"));
+    dirs
+}
+
+fn build_remote_backup_json(
+    state: &LiveRuntime,
     remote_id: Option<String>,
     scope: Option<String>,
 ) -> Result<String, String> {
@@ -3036,8 +3370,7 @@ fn export_remote_backup_json(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command(async)]
-fn export_profile_json(state: State<'_, LiveRuntime>, profile_id: String) -> Result<String, String> {
+fn build_profile_backup_json(state: &LiveRuntime, profile_id: &str) -> Result<String, String> {
     let eng = state.engine.lock_ok();
     let remote = eng
         .library
@@ -3055,6 +3388,150 @@ fn export_profile_json(state: State<'_, LiveRuntime>, profile_id: String) -> Res
         .validate(Some(state.platform.platform_name()))
         .map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(profile).map_err(|e| format!("导出方案失败：{e}"))
+}
+
+#[tauri::command(async)]
+fn export_remote_backup_json(
+    state: State<'_, LiveRuntime>,
+    remote_id: Option<String>,
+    scope: Option<String>,
+) -> Result<String, String> {
+    build_remote_backup_json(state.inner(), remote_id, scope)
+}
+
+#[tauri::command(async)]
+fn export_profile_json(state: State<'_, LiveRuntime>, profile_id: String) -> Result<String, String> {
+    build_profile_backup_json(state.inner(), &profile_id)
+}
+
+#[tauri::command]
+async fn export_backup_with_dialog(
+    app: AppHandle,
+    state: State<'_, LiveRuntime>,
+    kind: String,
+    remote_id: Option<String>,
+    profile_id: Option<String>,
+    default_filename: String,
+    dialog_title: String,
+) -> Result<Option<ExportedBackupResult>, String> {
+    let json = match kind.trim() {
+        "library" => build_remote_backup_json(state.inner(), None, Some("library".to_string()))?,
+        "remote" => build_remote_backup_json(state.inner(), remote_id, Some("remote".to_string()))?,
+        "profile" => build_profile_backup_json(state.inner(), profile_id.as_deref().unwrap_or(""))?,
+        other => return Err(format!("不支持的导出类型：{other}")),
+    };
+    let config_dir = state.engine.lock_ok().config_dir.clone();
+    let initial_dir = resolve_backup_initial_dir(&config_dir, &fallback_backup_dirs(&app, &config_dir));
+    let platform = Arc::clone(&state.platform);
+    let title = if dialog_title.trim().is_empty() {
+        "保存配置备份".to_string()
+    } else {
+        dialog_title.trim().to_string()
+    };
+    let name = if default_filename.trim().is_empty() {
+        "10RemoteHub-backup.json".to_string()
+    } else {
+        default_filename.trim().to_string()
+    };
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        platform.save_json_file_dialog(&title, initial_dir.as_deref(), &name)
+    })
+    .await
+    .map_err(|e| format!("保存文件对话框异常：{e}"))??;
+
+    let Some(raw_path) = picked else {
+        return Ok(None);
+    };
+    let path = resolve_safe_save_path(raw_path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("创建目标文件夹「{}」失败：{e}", parent.display())
+            })?;
+        }
+    }
+    remotehub_core::model::atomic_write(&path, json.as_bytes()).map_err(|e| {
+        format!("写入备份文件「{}」失败：{e}", path.display())
+    })?;
+    remember_backup_dir(&config_dir, &path);
+
+    let directory = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(Some(ExportedBackupResult {
+        path: path.display().to_string(),
+        directory,
+        file_name,
+    }))
+}
+
+#[tauri::command]
+async fn pick_backup_file_for_import(
+    app: AppHandle,
+    state: State<'_, LiveRuntime>,
+    dialog_title: String,
+) -> Result<Option<PickedBackupFile>, String> {
+    let config_dir = state.engine.lock_ok().config_dir.clone();
+    let initial_dir = resolve_backup_initial_dir(&config_dir, &fallback_backup_dirs(&app, &config_dir));
+    let platform = Arc::clone(&state.platform);
+    let title = if dialog_title.trim().is_empty() {
+        "选择配置备份文件".to_string()
+    } else {
+        dialog_title.trim().to_string()
+    };
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        platform.open_json_file_dialog(&title, initial_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("选择文件对话框异常：{e}"))??;
+
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("无法读取文件「{}」：{e}", path.display()))?;
+    if meta.len() > MAX_IMPORT_BACKUP_BYTES {
+        return Err(format!(
+            "备份文件「{}」体积过大（超过 50 MB），请确认选择了正确的 JSON 备份文件。",
+            path.display()
+        ));
+    }
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取备份文件「{}」失败：{e}", path.display()))?;
+    remember_backup_dir(&config_dir, &path);
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(Some(PickedBackupFile {
+        path: path.display().to_string(),
+        file_name,
+        content,
+    }))
+}
+
+#[tauri::command(async)]
+fn reveal_file_in_folder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let p = PathBuf::from(trimmed);
+    if p.exists() {
+        reveal_path(&p);
+        return Ok(());
+    }
+    if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+        reveal_path(parent);
+        return Ok(());
+    }
+    Err(format!("找不到路径「{trimmed}」"))
 }
 
 fn run_import_backup(
@@ -4086,6 +4563,8 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         win_hid: Mutex::new(None),
         #[cfg(target_os = "linux")]
         linux_hid: Mutex::new(None),
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        native_hud: Mutex::new(None),
         voice_dispatch_gate: Arc::new(Mutex::new(0)),
         stop_flag: Arc::clone(&stop_flag),
         quitting: Arc::clone(&quitting),
@@ -4097,6 +4576,7 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
         ui_locale_hint: AtomicU8::new(0),
         pending_navigate: Mutex::new(None),
         hud_idle_gen: Arc::new(AtomicU64::new(0)),
+        hud_idle_scheduled: Arc::new(AtomicBool::new(false)),
         epoch,
     };
 
@@ -4233,6 +4713,43 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
                 let _ = hud.set_ignore_cursor_events(true);
                 #[cfg(target_os = "macos")]
                 let _ = hud.set_visible_on_all_workspaces(true);
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                // Seed initial HUD options from saved settings and start the lightweight native
+                // OS HUD window (macOS NSPanel / Windows Win32 layered + GDI+).
+                {
+                    let eng = rt.engine.lock_ok();
+                    let en = is_english_ui(&rt, &eng.library);
+                    let mut st = hud_layout_state().lock_ok();
+                    st.prefs = eng.library.settings.get("input_overlays").cloned();
+                    st.config_dir = Some(eng.config_dir.clone());
+                    st.options = remotehub_runtime::NativeHudOptions::from_settings(
+                        &eng.library.settings,
+                        en,
+                        os_is_dark_mode(),
+                    );
+                }
+                let app_click = handle.clone();
+                let on_grid_click = move |index: usize| {
+                    let rt_click = app_click.state::<LiveRuntime>();
+                    let now_ms = rt_click.epoch.elapsed().as_millis() as u64;
+                    let notes = rt_click
+                        .engine
+                        .lock_ok()
+                        .click_grid_cell(index, now_ms, rt_click.platform.as_ref());
+                    emit_notifications(&app_click, notes);
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    *rt.native_hud.lock_ok() =
+                        Some(remotehub_hal_macos::MacNativeHud::new(on_grid_click));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    *rt.native_hud.lock_ok() =
+                        Some(remotehub_hal_windows::WinNativeHud::new(on_grid_click));
+                }
             }
             #[cfg(feature = "mapping-e2e")]
             if _mapping_e2e {
@@ -4896,6 +5413,9 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             test_action,
             export_remote_backup_json,
             export_profile_json,
+            export_backup_with_dialog,
+            pick_backup_file_for_import,
+            reveal_file_in_folder,
             import_backup_json,
             import_profile_json,
             rectify_remote_photo,
@@ -4981,6 +5501,11 @@ fn run_desktop(config_dir_override: Option<PathBuf>, start_hidden: bool, _mappin
             #[cfg(target_os = "linux")]
             {
                 *rt.linux_hid.lock_ok() = None;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let native_hud = rt.native_hud.lock_ok().take();
+                drop(native_hud);
             }
         }
     });
@@ -5088,5 +5613,69 @@ mod low_memory_mode_tests {
 
         settings.insert("theme".to_string(), serde_json::json!("auto"));
         assert_eq!(window_theme_from_settings(&settings), None);
+    }
+
+    #[test]
+    fn backup_directory_memory_and_json_extension_helpers_work() {
+        use super::{
+            ensure_json_extension, remember_backup_dir, resolve_backup_initial_dir,
+            resolve_safe_save_path,
+        };
+        use std::path::PathBuf;
+
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("/tmp/my-backup")),
+            PathBuf::from("/tmp/my-backup.json")
+        );
+        assert_eq!(
+            ensure_json_extension(PathBuf::from("/tmp/my-backup.json")),
+            PathBuf::from("/tmp/my-backup.json")
+        );
+
+        let root = std::env::temp_dir().join(format!("rh-backup-dir-test-{}", std::process::id()));
+        let cfg = root.join("config");
+        let chosen = root.join("custom-backups");
+        let fallback = root.join("fallback-docs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // Refuses unconfirmed overwrite when auto-appending `.json` collides with an existing file.
+        let existing_json = chosen.join("existing.json");
+        std::fs::write(&existing_json, b"{}").unwrap();
+        assert!(resolve_safe_save_path(chosen.join("existing")).is_err());
+        // Confirmed explicit `.json` selection is allowed.
+        assert_eq!(
+            resolve_safe_save_path(existing_json.clone()).unwrap(),
+            existing_json
+        );
+        // Brand-new stem without extension gets `.json` cleanly.
+        assert_eq!(
+            resolve_safe_save_path(chosen.join("fresh")).unwrap(),
+            chosen.join("fresh.json")
+        );
+
+        // Before remembering, falls back to the first existing directory.
+        assert_eq!(
+            resolve_backup_initial_dir(&cfg, &[root.join("missing"), fallback.clone()]),
+            Some(fallback.clone())
+        );
+
+        // Remembering a file saves its parent directory for subsequent export/import dialogs.
+        remember_backup_dir(&cfg, &chosen.join("10RemoteHub-backup.json"));
+        assert_eq!(
+            resolve_backup_initial_dir(&cfg, &[fallback.clone()]),
+            Some(chosen.clone())
+        );
+
+        // If the remembered directory is later deleted, gracefully fall back instead of breaking.
+        std::fs::remove_dir_all(&chosen).unwrap();
+        assert_eq!(
+            resolve_backup_initial_dir(&cfg, &[fallback.clone()]),
+            Some(fallback)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

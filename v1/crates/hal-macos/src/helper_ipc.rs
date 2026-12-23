@@ -41,6 +41,9 @@ pub const HELPER_PROTOCOL_VERSION: u32 = 1;
 pub enum HelperRequest {
     Ping,
     SetVoice { active: bool },
+    /// Restart macOS `coreaudiod` so an already-installed `RemoteHubAudio.driver` registers
+    /// `10RemoteHub Microphone` (Issue #33 cold-boot AMFI recovery).
+    ReloadAudio,
     Shutdown,
 }
 
@@ -86,6 +89,10 @@ pub enum HelperEvent {
         bytes: Vec<u8>,
     },
     VoiceEnd,
+    ReloadAudioResult {
+        ok: bool,
+        detail: String,
+    },
     Error {
         stage: String,
         detail: String,
@@ -102,6 +109,47 @@ pub fn virtual_mic_plugin_installed(custom_path: Option<&Path>) -> bool {
 pub fn mac_helper_installed() -> bool {
     Path::new(HELPER_INSTALL_DIR).join("device-capture").is_file()
         && Path::new(HELPER_LAUNCHD_PLIST).is_file()
+}
+
+/// Ask the privileged `remotehub-mac-helper` LaunchDaemon to reload `coreaudiod` without a
+/// password prompt (Issue #33: recovers `10RemoteHub Microphone` after macOS 15 cold-boot AMFI
+/// race). Returns `Err` when the helper is absent, outdated, or rejects the request so callers
+/// can fall back cleanly to a standard macOS admin prompt.
+#[cfg(target_os = "macos")]
+pub fn reload_coreaudio_via_helper() -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(HELPER_SOCKET_PATH)
+        .map_err(|e| format!("无法连接系统辅助服务：{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = serde_json::to_string(&HelperRequest::ReloadAudio)
+        .map_err(|e| format!("序列化重载请求失败：{e}"))?;
+    writeln!(stream, "{req}").map_err(|e| format!("发送重载请求失败：{e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("刷新重载请求失败：{e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("读取辅助服务响应失败：{e}"))?;
+    if n == 0 {
+        return Err("辅助服务未返回结果".to_string());
+    }
+    match serde_json::from_str::<HelperEvent>(line.trim()) {
+        Ok(HelperEvent::ReloadAudioResult { ok: true, .. }) => Ok(()),
+        Ok(HelperEvent::ReloadAudioResult { ok: false, detail }) => Err(detail),
+        Ok(HelperEvent::Error { detail, .. }) => Err(detail),
+        _ => Err("辅助服务版本较旧，不支持一键重载音频服务".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reload_coreaudio_via_helper() -> Result<(), String> {
+    Err("仅支持 macOS".to_string())
 }
 
 /// Parse structured `(CollectorStage, interface, errno)` from `Capture.c` / helper error messages
@@ -832,6 +880,7 @@ fn run_client_loop(
                                 exclusive_keys: false,
                             }));
                         }
+                        HelperEvent::ReloadAudioResult { .. } => {}
                     }
                 }
                 Err(e)

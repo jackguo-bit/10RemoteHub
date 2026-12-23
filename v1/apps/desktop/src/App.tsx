@@ -17,6 +17,7 @@ import {
   confirmExclusiveTakeover,
   downloadUpdate,
   emergencyStopVoice,
+  exportBackupWithDialog,
   exportRemoteBackupJson,
   fetchDiagnosticsBundle,
   exportProfileJson,
@@ -49,6 +50,8 @@ import {
   openBackupsFolder,
   openExternalUrl,
   openPermissionSettings,
+  pickBackupFileForImport,
+  revealFileInFolder,
   installKeyTopUp,
   keyTopUpStatus,
   uninstallKeyTopUp,
@@ -93,8 +96,8 @@ import { PhoneRemoteView } from "./components/PhoneRemoteView";
 import { type MouseMoveBindings, initialMouseMoveBindings } from "./mouseMove";
 import { type NineKeyBindings, initialBindings, shareBindings } from "./nineKey";
 import {
-  evaluateOnboardingInitialStep,
   evaluateOnboardingReadiness,
+  evaluateStartupOnboarding,
   OnboardingModal,
   isReceiverNeeded,
   isTakeoverUsbPair,
@@ -237,6 +240,8 @@ export default function App() {
   const [status, setStatus] = useState<SourceStatus | null>(null);
   const [redetecting, setRedetecting] = useState(false);
   const [library, setLibrary] = useState<RemoteLibraryData | null>(null);
+  const libraryRef = useRef<RemoteLibraryData | null>(null);
+  libraryRef.current = library;
   const [configLoadError, setConfigLoadError] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<PermissionsSnapshot | null>(null);
   const [keyTopUp, setKeyTopUp] = useState<KeyTopUpStatus | null>(null);
@@ -319,6 +324,7 @@ export default function App() {
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingInitialStep, setOnboardingInitialStep] = useState(0);
+  const [onboardingMacPermissionOnly, setOnboardingMacPermissionOnly] = useState(false);
   const [lastPressedKey, setLastPressedKey] = useState<VerifiedKeySignal | null>(null);
   const pressedSeqRef = useRef(0);
   const onboardingEvaluatedRef = useRef(false);
@@ -378,7 +384,11 @@ export default function App() {
   const [updateError, setUpdateError] = useState("");
   const autoCheckedRef = useRef(false);
 
-  const [feedback, setFeedback] = useState<{ text: string; isError: boolean }>({
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    isError: boolean;
+    action?: { label: string; onClick: () => void };
+  }>({
     text: "",
     isError: false,
   });
@@ -393,15 +403,25 @@ export default function App() {
   const importProfileRef = useRef<HTMLInputElement | null>(null);
 
   // The footer status bar sits under every modal; while one is open, float the message above it.
-  const [floatFeedback, setFloatFeedback] = useState<{ text: string; isError: boolean; id: number } | null>(
-    null
+  const [floatFeedback, setFloatFeedback] = useState<{
+    text: string;
+    isError: boolean;
+    id: number;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
+  const tell = useCallback(
+    (
+      text: string,
+      isError = false,
+      action?: { label: string; onClick: () => void }
+    ) => {
+      setFeedback({ text, isError, action });
+      if (text && typeof document !== "undefined" && document.querySelector(".rh-modal-backdrop")) {
+        setFloatFeedback({ text, isError, id: Date.now(), action });
+      }
+    },
+    []
   );
-  const tell = useCallback((text: string, isError = false) => {
-    setFeedback({ text, isError });
-    if (text && typeof document !== "undefined" && document.querySelector(".rh-modal-backdrop")) {
-      setFloatFeedback({ text, isError, id: Date.now() });
-    }
-  }, []);
   useEffect(() => {
     if (!floatFeedback) return;
     const t = window.setTimeout(() => setFloatFeedback(null), floatFeedback.isError ? 10_000 : 6_000);
@@ -687,29 +707,31 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [tab, isMac, permissions]);
 
-  // Auto-open guided onboarding once on first launch when setup steps are pending
+  // Auto-open guided onboarding on first launch, or a focused macOS permission re-grant dialog
+  // when an already-onboarded Mac user loses Accessibility / Input Monitoring (e.g. after v1.1.4 signing upgrade).
   useEffect(() => {
     if (!library || !permissions || (isWin && !status) || configLoadError || onboardingEvaluatedRef.current) return;
     onboardingEvaluatedRef.current = true;
-    if (library.settings?.onboarding_completed === true) return;
     const activeRem =
       library.remotes.find((r) => r.id === library.active) ?? library.remotes[0] ?? null;
-    const firstPending = evaluateOnboardingInitialStep({
+    const decision = evaluateStartupOnboarding({
       isMac,
       isWin,
+      onboardingCompleted: library.settings?.onboarding_completed === true,
       permissions,
       status,
       receiver: receiverState,
       remotes: library.remotes,
       activeRemote: activeRem,
     });
-    if (firstPending !== null) {
-      setOnboardingInitialStep(firstPending);
+    if (decision.open) {
+      setOnboardingInitialStep(decision.initialStep);
+      setOnboardingMacPermissionOnly(decision.macPermissionOnly);
       setOnboardingOpen(true);
-    } else {
+    } else if (decision.markCompleted) {
       void setOnboardingCompleted(true);
     }
-  }, [library, permissions, status, configLoadError, isMac, isWin]);
+  }, [library, permissions, status, receiverState, configLoadError, isMac, isWin]);
 
   const visibleNavTabs = useMemo(
     () => NAV_TABS.filter((t) => t.id !== "phone" || Boolean(phoneOverview?.enabled) || tab === "phone"),
@@ -1272,11 +1294,6 @@ export default function App() {
       const isAll = targetRemote === "all";
       const remote = isAll ? null : (targetRemote ?? activeRemote);
       if (!isAll && !remote) return;
-      const json = await exportRemoteBackupJson(isAll ? undefined : remote!.id);
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
       const dateTag = formatBackupDate();
       const safeName = isAll
         ? tr(`10RemoteHub-全部配置备份-${dateTag}`, `10RemoteHub-full-backup-${dateTag}`)
@@ -1284,7 +1301,46 @@ export default function App() {
             `${remote!.name.replace(/[\\/:*?"<>|]/g, "-")}-完整备份-${dateTag}`,
             `${remote!.name.replace(/[\\/:*?"<>|]/g, "-")}-backup-${dateTag}`
           );
-      a.download = `${safeName}.json`;
+      const defaultFilename = `${safeName}.json`;
+
+      if (isTauriRuntime()) {
+        const saved = await exportBackupWithDialog({
+          kind: isAll ? "library" : "remote",
+          remoteId: isAll ? undefined : remote!.id,
+          defaultFilename,
+          dialogTitle: isAll
+            ? tr("导出全部配置备份", "Save Full Backup")
+            : tf("导出「{name}」完整备份", 'Save Backup for "{name}"', { name: remote!.name }),
+        });
+        if (!saved) return;
+        tell(
+          isAll
+            ? tf("已保存全部配置备份至：{path}", "Saved full backup to: {path}", {
+                path: saved.path,
+              })
+            : tf("已保存「{name}」备份至：{path}", 'Saved "{name}" backup to: {path}', {
+                name: remote!.name,
+                path: saved.path,
+              }),
+          false,
+          {
+            label: tr("打开所在文件夹", "Show in Folder"),
+            onClick: () => {
+              void revealFileInFolder(saved.path).catch((err) =>
+                tell(localizeBackendMessage(String(err)), true)
+              );
+            },
+          }
+        );
+        return;
+      }
+
+      const json = await exportRemoteBackupJson(isAll ? undefined : remote!.id);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = defaultFilename;
       a.click();
       URL.revokeObjectURL(url);
       tell(
@@ -1312,15 +1368,44 @@ export default function App() {
   const handleExportProfile = async () => {
     if (!activeProfile) return;
     try {
+      const defaultFilename = tr(
+        `${activeProfile.name.replace(/[\\/:*?"<>|]/g, "-")}-按键配置.json`,
+        `${activeProfile.name.replace(/[\\/:*?"<>|]/g, "-")}-profile.json`
+      );
+      if (isTauriRuntime()) {
+        const saved = await exportBackupWithDialog({
+          kind: "profile",
+          profileId: activeProfile.id,
+          defaultFilename,
+          dialogTitle: tf("导出配置方案「{name}」", 'Save Profile "{name}"', {
+            name: activeProfile.name,
+          }),
+        });
+        if (!saved) return;
+        tell(
+          tf("已保存配置方案「{name}」至：{path}", 'Saved profile "{name}" to: {path}', {
+            name: activeProfile.name,
+            path: saved.path,
+          }),
+          false,
+          {
+            label: tr("打开所在文件夹", "Show in Folder"),
+            onClick: () => {
+              void revealFileInFolder(saved.path).catch((err) =>
+                tell(localizeBackendMessage(String(err)), true)
+              );
+            },
+          }
+        );
+        return;
+      }
+
       const json = await exportProfileJson(activeProfile.id);
       const blob = new Blob([json], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = tr(
-        `${activeProfile.name.replace(/[\\/:*?"<>|]/g, "-")}-按键配置.json`,
-        `${activeProfile.name.replace(/[\\/:*?"<>|]/g, "-")}-profile.json`
-      );
+      a.download = defaultFilename;
       a.click();
       URL.revokeObjectURL(url);
       tell(
@@ -1381,44 +1466,101 @@ export default function App() {
       );
   };
 
+  const processImportedBackupText = (
+    text: string,
+    sourceFileName?: string,
+    latestLibrary?: RemoteLibraryData | null
+  ) => {
+    const currentLib = latestLibrary !== undefined ? latestLibrary : libraryRef.current;
+    if (!currentLib || currentLib.remotes.length === 0) {
+      // Restore a full-library backup into a fresh/empty library with replace=true so saved
+      // settings, chat_focus, and 0-remote library backups survive intact (R8-05)!
+      let isLibraryBackup = false;
+      try {
+        const parsed = JSON.parse(text) as { format?: string; scope?: string; remotes?: unknown };
+        isLibraryBackup =
+          parsed?.scope === "library" ||
+          (parsed?.format !== "10remotehub.backup.v1" && Array.isArray(parsed?.remotes));
+      } catch {
+        // Let backend parser report the exact validation error.
+      }
+      executeBackupImport(text, isLibraryBackup);
+      return;
+    }
+    const filePrefix = sourceFileName
+      ? tf("已选择「{name}」。", 'Selected "{name}". ', { name: sourceFileName })
+      : "";
+    setConfirmDialog({
+      title: tr("导入配置备份", "Import Backup"),
+      description:
+        filePrefix +
+        tr(
+          "支持完整备份、旧版配置文件或单方案文件（自动恢复照片、按键动作与初始报文）。选择覆盖当前配置，还是作为新增保留？",
+          "Supports full backups, legacy configs, and single profiles (photos, mappings, and raw packets included). Replace existing config or add alongside it?"
+        ),
+      confirmLabel: tr("覆盖当前", "Replace Current"),
+      secondaryLabel: tr("保留为新增", "Add as New"),
+      onConfirm: () => {
+        setConfirmDialog(null);
+        executeBackupImport(text, true);
+      },
+      onSecondary: () => {
+        setConfirmDialog(null);
+        executeBackupImport(text, false);
+      },
+    });
+  };
+
+  const resolveFreshLibraryForImport = async (): Promise<RemoteLibraryData | null> => {
+    const cur = libraryRef.current;
+    if (cur && cur.remotes.length > 0) {
+      return cur;
+    }
+    if (!isTauriRuntime()) {
+      return cur;
+    }
+    try {
+      const snap = await loadLibrarySnapshot();
+      setLibrary(snap.library);
+      libraryRef.current = snap.library;
+      libraryRevisionRef.current = snap.revision ?? libraryRevisionRef.current;
+      return snap.library;
+    } catch {
+      // If snapshot check fails while remotes may exist on disk, avoid blind auto-replace.
+      return cur;
+    }
+  };
+
+  const handleOpenImportBackup = async () => {
+    if (!isTauriRuntime()) {
+      importProfileRef.current?.click();
+      return;
+    }
+    try {
+      const picked = await pickBackupFileForImport(
+        tr("选择配置备份文件", "Choose Backup File")
+      );
+      if (!picked) return;
+      const freshLib = await resolveFreshLibraryForImport();
+      processImportedBackupText(picked.content, picked.file_name, freshLib);
+    } catch (err) {
+      tell(
+        tf("导入失败：{err}", "Import failed: {err}", {
+          err: localizeBackendMessage(String(err)),
+        }),
+        true
+      );
+    }
+  };
+
   const handleImportProfile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
     try {
       const text = await file.text();
-      if (!library || library.remotes.length === 0) {
-        // Restore a full-library backup into a fresh/empty library with replace=true so saved
-        // settings, chat_focus, and 0-remote library backups survive intact (R8-05)!
-        let isLibraryBackup = false;
-        try {
-          const parsed = JSON.parse(text) as { format?: string; scope?: string; remotes?: unknown };
-          isLibraryBackup =
-            parsed?.scope === "library" ||
-            (parsed?.format !== "10remotehub.backup.v1" && Array.isArray(parsed?.remotes));
-        } catch {
-          // Let backend parser report the exact validation error.
-        }
-        executeBackupImport(text, isLibraryBackup);
-        return;
-      }
-      setConfirmDialog({
-        title: tr("导入配置备份", "Import Backup"),
-        description: tr(
-          "支持完整备份、旧版配置文件或单方案文件（自动恢复照片、按键动作与初始报文）。选择覆盖当前配置，还是作为新增保留？",
-          "Supports full backups, legacy configs, and single profiles (photos, mappings, and raw packets included). Replace existing config or add alongside it?"
-        ),
-        confirmLabel: tr("覆盖当前", "Replace Current"),
-        secondaryLabel: tr("保留为新增", "Add as New"),
-        onConfirm: () => {
-          setConfirmDialog(null);
-          executeBackupImport(text, true);
-        },
-        onSecondary: () => {
-          setConfirmDialog(null);
-          executeBackupImport(text, false);
-        },
-      });
+      const freshLib = await resolveFreshLibraryForImport();
+      processImportedBackupText(text, file.name, freshLib);
     } catch (err) {
       tell(
         tf("导入失败：{err}", "Import failed: {err}", {
@@ -1671,6 +1813,7 @@ export default function App() {
       setTab("phone");
     } else if (navRequest.target === "onboarding") {
       setOnboardingInitialStep(0);
+      setOnboardingMacPermissionOnly(false);
       setOnboardingOpen(true);
     } else if (navRequest.target === "update") {
       setTab("settings");
@@ -1797,10 +1940,15 @@ export default function App() {
   const handleInstallVirtualMic = useCallback(async () => {
     setVirtualMicBusy(true);
     tell(
-      tStatic(
-        "正在安装内置虚拟麦克风（VB-CABLE，来自 www.vb-cable.com 捐赠软件），请确认系统授权弹窗…",
-        "Installing bundled virtual microphone (VB-CABLE, donationware from www.vb-cable.com) — please approve the system prompt…"
-      )
+      isMac
+        ? tStatic(
+            "正在重新加载系统虚拟麦克风（音频服务将重启 1–2 秒）…",
+            "Reloading system virtual microphone (audio service will restart for 1–2 seconds)…"
+          )
+        : tStatic(
+            "正在安装内置虚拟麦克风（VB-CABLE，来自 www.vb-cable.com 捐赠软件），请确认系统授权弹窗…",
+            "Installing bundled virtual microphone (VB-CABLE, donationware from www.vb-cable.com) — please approve the system prompt…"
+          )
     );
     try {
       const msg = await installVirtualMic();
@@ -1811,7 +1959,7 @@ export default function App() {
     } finally {
       setVirtualMicBusy(false);
     }
-  }, [refresh, tell]);
+  }, [isMac, refresh, tell]);
 
   const handleOpenPermission = useCallback(
     async (kind: string) => {
@@ -1856,6 +2004,7 @@ export default function App() {
   const closeOnboarding = useCallback(
     (targetTab?: NavTabId, markCompleted = true) => {
       setOnboardingOpen(false);
+      setOnboardingMacPermissionOnly(false);
       // Only persist completion when EVERY platform prerequisite is genuinely satisfied (R5-22).
       if (markCompleted && pendingSetup.complete && !configLoadError) {
         void setOnboardingCompleted(true);
@@ -2195,6 +2344,7 @@ export default function App() {
           isMac={isMac}
           isWin={isWin}
           initialStep={onboardingInitialStep}
+          macPermissionOnly={onboardingMacPermissionOnly}
           permissions={permissions}
           status={status}
           receiver={receiverState}
@@ -2239,11 +2389,13 @@ export default function App() {
           }}
           onOpenAddRemote={() => {
             setOnboardingOpen(false);
+            setOnboardingMacPermissionOnly(false);
             setAddRemoteOpen(true);
           }}
           onOpenImportBackup={() => {
             setOnboardingOpen(false);
-            importProfileRef.current?.click();
+            setOnboardingMacPermissionOnly(false);
+            void handleOpenImportBackup();
           }}
           onFinishToMapping={() =>
             closeOnboarding(library && library.remotes.length > 0 ? "mapping" : "remotes", true)
@@ -2422,6 +2574,7 @@ export default function App() {
               className="rh-setup-banner-btn"
               onClick={() => {
                 setOnboardingInitialStep(pendingSetup.firstStep);
+                setOnboardingMacPermissionOnly(false);
                 setOnboardingOpen(true);
               }}
             >
@@ -2518,7 +2671,7 @@ export default function App() {
                     "支持导入完整备份、旧版配置文件或单方案配置",
                     "Import full backups, legacy configs, or single profiles"
                   )}
-                  onClick={() => importProfileRef.current?.click()}
+                  onClick={() => void handleOpenImportBackup()}
                 >
                   {tr("导入备份…", "Import…")}
                 </button>
@@ -2611,7 +2764,7 @@ export default function App() {
               <button
                 type="button"
                 className="rh-btn"
-                onClick={() => importProfileRef.current?.click()}
+                onClick={() => void handleOpenImportBackup()}
               >
                 {tr("导入备份…", "Import Backup…")}
               </button>
@@ -2648,7 +2801,7 @@ export default function App() {
                   <button
                     type="button"
                     className="rh-btn"
-                    onClick={() => importProfileRef.current?.click()}
+                    onClick={() => void handleOpenImportBackup()}
                   >
                     {tr("从备份导入…", "Import from Backup…")}
                   </button>
@@ -3769,18 +3922,37 @@ export default function App() {
                                   "安装包已内置官方原版 VB-CABLE（来自 www.vb-cable.com 捐赠软件），点击右侧可一键补装并自动保留你原有的默认扬声器与麦克风；如刚安装过请重启一次电脑。",
                                   "Official VB-CABLE (donationware from www.vb-cable.com) is bundled — click to install while preserving your default speaker/mic. Reboot if you just installed it."
                                 )
-                            : tr(
-                                "请在语音输入法中选择「系统默认」或本应用的虚拟麦克风。",
-                                'Select "System Default" or this app\'s virtual microphone in your dictation app.'
-                              )
+                            : isMac && !permissions?.virtual_mic_installed
+                              ? tr(
+                                  "系统暂未识别到 10RemoteHub Microphone（macOS 15 冷开机后偶发未注册）。点右侧一键修复将重启音频服务（声音中断 1–2 秒）即可恢复；若仍未出现，请重新运行安装包。",
+                                  "10RemoteHub Microphone is not currently registered (can happen after a cold boot on macOS 15). Click Reload to restart the audio service (1–2 s audio pause) and recover."
+                                )
+                              : tr(
+                                  "请在语音输入法中选择「系统默认」或本应用的虚拟麦克风。",
+                                  'Select "System Default" or this app\'s virtual microphone in your dictation app.'
+                                )
                         }
                         control={
                           <>
                             <StatusPill tone={permissions?.virtual_mic_installed ? "ok" : "neutral"}>
                               {permissions?.virtual_mic_installed
                                 ? tr("已就绪", "Ready")
-                                : tr("待安装", "Not Installed")}
+                                : isMac
+                                  ? tr("未就绪", "Not Ready")
+                                  : tr("待安装", "Not Installed")}
                             </StatusPill>
+                            {isMac && !permissions?.virtual_mic_installed && (
+                              <button
+                                type="button"
+                                className="rh-btn is-sm is-primary"
+                                disabled={virtualMicBusy}
+                                onClick={() => void handleInstallVirtualMic()}
+                              >
+                                {virtualMicBusy
+                                  ? tr("正在修复…", "Reloading…")
+                                  : tr("修复虚拟麦克风", "Reload Virtual Mic")}
+                              </button>
+                            )}
                             {isWin && !permissions?.virtual_mic_installed && (
                               <button
                                 type="button"
@@ -4601,6 +4773,7 @@ export default function App() {
                     className="rh-btn is-sm"
                     onClick={() => {
                       setOnboardingInitialStep(0);
+                      setOnboardingMacPermissionOnly(false);
                       setOnboardingOpen(true);
                     }}
                   >
@@ -5094,7 +5267,7 @@ export default function App() {
                   <button
                     type="button"
                     className="rh-btn"
-                    onClick={() => importProfileRef.current?.click()}
+                    onClick={() => void handleOpenImportBackup()}
                   >
                     {SETTINGS_COPY.backupImportButton}
                   </button>
@@ -5176,7 +5349,19 @@ export default function App() {
             role="status"
             onClick={() => setFloatFeedback(null)}
           >
-            {floatFeedback.text}
+            <span>{floatFeedback.text}</span>
+            {floatFeedback.action && (
+              <button
+                type="button"
+                className="rh-link-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  floatFeedback.action?.onClick();
+                }}
+              >
+                {floatFeedback.action.label}
+              </button>
+            )}
           </div>
         )}
 
@@ -5186,13 +5371,29 @@ export default function App() {
           role="status"
           aria-live="polite"
         >
-          <span className="rh-feedback-msg">
+          <span
+            className="rh-feedback-msg"
+            title={feedback.text || undefined}
+          >
             {feedback.text || (tab === "mapping" ? STATUS_COPY.mappingIdleHint : "")}
           </span>
-          {undoSnapshot && (
-            <button type="button" className="rh-link-btn" onClick={() => void handleUndo()}>
-              {tr("撤销上一步", "Undo")}
-            </button>
+          {(feedback.action || undoSnapshot) && (
+            <span className="rh-feedback-actions">
+              {feedback.action && (
+                <button
+                  type="button"
+                  className="rh-link-btn"
+                  onClick={feedback.action.onClick}
+                >
+                  {feedback.action.label}
+                </button>
+              )}
+              {undoSnapshot && (
+                <button type="button" className="rh-link-btn" onClick={() => void handleUndo()}>
+                  {tr("撤销上一步", "Undo")}
+                </button>
+              )}
+            </span>
           )}
         </footer>
       </main>

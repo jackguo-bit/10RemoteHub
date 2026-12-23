@@ -152,8 +152,8 @@ export const ONBOARDING_COPY = {
   },
   get macPermTip() {
     return tr(
-      "若之前装过旧版，系统设置里已勾着 10RemoteHub 但仍显示「未授权」（macOS 更新后旧签名条目会失效，只拨开关不会刷新），点右侧「已勾选仍未生效？」即可自动清除旧记录并重新添加。",
-      "Upgrading from an older build? If 10RemoteHub is already checked in System Settings yet still shows unauthorized, macOS may hold a stale signature entry — click \"Still not working?\" to reset and re-add it."
+      "从 1.1.3 或更早版本首次升级到 1.1.4（苹果官方正式签名）后，系统设置里旧的 10RemoteHub 勾选记录会失效（只拨开关不会刷新）；点右侧「已勾选仍未生效？」即可一键清除旧记录并重新勾选。只需重勾这一次，以后升级权限将永久保留。",
+      "Upgrading from v1.1.3 or earlier to v1.1.4 (official Apple Developer ID signing)? Old 10RemoteHub entries in System Settings become stale and toggling them will not refresh — click \"Still not working?\" to reset and re-add once. Future upgrades will preserve permissions."
     );
   },
   get winSetupIntro() {
@@ -285,8 +285,8 @@ export const SETTINGS_COPY = {
   get lowMemTitle() { return tr("关闭窗口时释放界面内存（省内存）", "Release UI Memory When Window Closes"); },
   get lowMemDesc() {
     return tr(
-      "关闭主窗口或浮窗闲置后销毁网页界面，仅保留轻量后台服务处理遥控器按键与语音（大幅降低常驻内存）；点托盘/菜单栏图标时自动重新打开，开机静默自启也不预建界面。",
-      "Destroys the WebView when closed or idle so only the lightweight background service stays resident for remotes and voice; clicking the tray/menu-bar icon recreates the UI on demand."
+      "关闭主窗口时销毁设置页网页界面，大幅降低常驻内存；收音状态、九键输入、九宫格、鼠标移动等桌面浮窗已改用系统原生轻量窗口，后台状态也能瞬间弹出不卡顿。点托盘/菜单栏图标时自动重新打开设置页。",
+      "Destroys the Settings WebView when closed to reduce resident RAM; desktop overlays (voice status, 9-key input, 9-grid, mouse move, and toasts) use lightweight native OS windows so they appear instantly in the background. Clicking the tray/menu-bar icon reopens Settings on demand."
     );
   },
   get appLayersTitle() { return tr("按前台应用自动切换按键层", "Auto-Switch Key Layer by Foreground App"); },
