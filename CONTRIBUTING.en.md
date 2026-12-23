@@ -5,9 +5,9 @@
 The v1.0 codebase lives under `v1/` (Rust + Tauri backend, React + TypeScript + Vite frontend). You will need Rust stable, Node.js, and pnpm.
 
 - **Tests**: Run `cargo test --workspace` inside `v1/`; for the frontend, run `pnpm install`, `pnpm test`, and `pnpm build` (includes TypeScript type-checking) inside `v1/apps/desktop`.
-- **Windows installer**: Run `v1/apps/desktop/packaging/windows/build_setup_exe.ps1 -VbCableZip <official-vbcable-zip>` on Windows (runs all tests before packaging).
-- **macOS installer**: Run `v1/apps/desktop/packaging/macos/build_release_mac.sh` for both architectures and `build_setup_pkg.sh` to assemble the `.pkg`. The bundled `libusb` is built from official source targeting macOS 12 via `build_libusb.sh`.
-- **Android APK**: Run `v1/apps/android/scripts/build_rust_android.sh` to cross-compile and strip `arm64-v8a` Rust native libraries, then run `gradle :app:testDebugUnitTest :app:assembleRelease` in `v1/apps/android`, followed by `zipalign` and `apksigner`.
+- **Windows installer**: Run `v1/apps/desktop/packaging/windows/build_setup_exe.ps1 -VbCableZip <official-vbcable-zip> -WinUHidDir <winuhid-driver-dir>` on Windows (runs all tests before packaging; `-WinUHidDir` is optional and bundles the MIT WinUHid virtual keyboard driver).
+- **macOS installer**: Run `v1/apps/desktop/packaging/macos/build_release_mac.sh` for both architectures and `build_setup_pkg.sh` to assemble the `.pkg` (set `NOTARY_PROFILE=<keychain-profile>` for Apple Developer ID notarization and stapling). The bundled `libusb` is built from official source targeting macOS 12 via `build_libusb.sh`.
+- **Android APK**: Run `v1/apps/android/scripts/build_rust_android.sh` to cross-compile and strip `arm64-v8a` and `armeabi-v7a` Rust native libraries, then run `gradle :app:testDebugUnitTest :app:assembleRelease` in `v1/apps/android`, followed by `zipalign` and `apksigner`.
 - **Third-party notices**: Whenever Rust or npm dependencies change, run `python3 v1/scripts/third_party_notices.py` to refresh the bundled `THIRD_PARTY_NOTICES.txt`.
 - **Path hygiene**: All platform packaging scripts remap local machine paths out of release binaries (`--remap-path-prefix`). Before publishing, verify with `strings` that no personal paths leak into release binaries.
 

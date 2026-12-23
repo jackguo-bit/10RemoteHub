@@ -14,11 +14,11 @@
 | `v1/crates/cli` | MIT | 单二进制 `10remotehub-cli`：直接读写配置，写入后通知正在运行的主程序重新载入 |
 | `v1/crates/ffi-mobile` | MIT | 面向 Android（Kotlin/JNI）与 iOS（Swift）的移动端桥接层：封好 `0416:0602` OTG、`FIBER0D`、`ATV Voice`、`HID mSBC`、通用 BLE HID、WAV 打包、九键词库与配置迁移 |
 | `v1/crates/ble-hci-direct` | MIT | 基于 `nusb` 的外接蓝牙棒直连栈（含 `0BDA:*` 固件搬运与注册、BLE Central、SMP、GATT） |
-| `v1/crates/hal-{macos,windows}` | MIT | 各桌面平台采集、原按键屏蔽、键鼠/AX/UIA 注入与音频路由（macOS、Windows 均已实机测试，四类遥控器见 [docs/REMOTE-TYPES.md](docs/REMOTE-TYPES.md)）。Windows 虚拟麦克风为 WASAPI 写入线程（`wasapi.rs`），说话期间保持自身会话不被静音、暂时静音 CABLE Input 上的其他程序；对系统的改动记在 `vmic_state.rs`，启动时补恢复 |
+| `v1/crates/hal-{macos,windows}` | MIT | 各桌面平台采集、原按键屏蔽、键鼠/AX/UIA 注入、音频路由、系统原生轻量浮窗（macOS AppKit `NSPanel` / Windows Win32 + `gdiplus.dll` 分层窗口，覆盖语音、轻提示、鼠标移动、九键、九宫格、应用切换器 6 类高频浮窗）与原生文件对话框（macOS `NSSavePanel`/`NSOpenPanel`、Windows COM `IFileSaveDialog`/`IFileOpenDialog`）。Windows 内置 `WinUHid` 虚拟 USB 键盘通信与 WASAPI 虚拟麦克风写入线程（`wasapi.rs`，`vmic_state.rs` 崩溃补恢复）；macOS `remotehub-mac-helper` 同时提供受控制台用户校验与限流的 `ReloadAudio` 虚拟麦自愈（四类遥控器见 [docs/REMOTE-TYPES.md](docs/REMOTE-TYPES.md)） |
 | `v1/crates/hal-linux` | MIT | Linux 与 Android-Root 平台层：`evdev`（`EVIOCGRAB`）采集、`/dev/uinput`（X11/Wayland 通用）+ `xdotool` 注入、PipeWire/PulseAudio 零驱动虚拟麦克风（含 `virtual-mic-restore.json` 崩溃落盘恢复与启动失败回滚）、XDG 静默自启动、X11 前台/窗口控制、`udev` 规则与 `remotehub-rootd` 守护进程（Ubuntu 编译与自动化测试通过，待实体遥控器真机验收） |
 | `v1/crates/phone-remote` | MIT | 微信 / 手机局域网扫码遥控电脑服务：WebSocket 协议 v2、配对鉴权与握手前限流、白名单应用/文件门控、内嵌面板配置真源同步，以及带时长/断流/关开关看门狗的语音桥接；停服 / 换配对码时只关发送方向并停止执行被踢连接的指令，监听全部地址时跳过 `127.0.0.1` 已被占的端口，运行记录写 `logs/phone-remote.log`（文字只记字数） |
 | `v1/crates/win-driver-service` | MIT | Windows 轻量化安装期与按需 WinUSB 管理服务（预写 GUID → 安装 → 校验上线 → 卸载自动还原） |
-| `v1/apps/desktop` | MIT | Tauri v2 桌面主程序（React + TypeScript + Vite，中英文 i18n）与 NSIS `Setup.exe` / macOS `Setup.pkg` / Linux `.deb` 打包 |
+| `v1/apps/desktop` | MIT | Tauri v2 桌面主程序（React + TypeScript + Vite，中英文 i18n；6 类高频浮窗走系统原生轻量窗口，仅键位速查保留按需网页浮窗并在闲置 30 秒后自动释放）与 NSIS `Setup.exe`（内置 VB-CABLE + MIT `WinUHid`）/ macOS `Setup.pkg`（Apple Developer ID 正式签名与 Apple 官方公证）/ Linux `.deb` 打包 |
 | `v1/apps/android` | MIT | Kotlin + Compose 原生安卓与安卓电视通用应用（最低 Android 7.0 / API 24，支持 `arm64-v8a` 与 `armeabi-v7a`，内置 `libremotehub_ffi.so` 与 `libremotehub_rootd.so`，支持 USB OTG、BLE GATT、无障碍改键、虚拟鼠标、框选导航、毛玻璃浮层、离线九键输入法、OpenAI 兼容 ASR、可选 Root `evdev/uinput` 增强、局域网「飞鼠遥控器」小程序扫码被控、Android TV 横屏/方向键适配、DeX / 外接多屏手势浮层跟随、含照片的配置备份导入导出与手机→电视无线推送/网页配置后台/CLI 接口，以及官网 Cloudflare 优先 + GitHub / 公益线路自动回退的签名校验在线更新） |
 | `v1/apps/ios` | MIT | *(阶段 3，雏形)* SwiftUI 伴侣与 BLE 私有语音 / 快捷指令工具 |
 

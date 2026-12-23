@@ -71,20 +71,20 @@ Users obtain diagnostics from **General Settings → Copy Diagnostics for AI**. 
 | `keys.code: waiting_for_device` | Receiver or remote not detected yet: confirm it is plugged in or paired in Bluetooth, then click **Re-detect** in the sidebar. |
 | `keys.code: driver_interface_inactive` | Receiver interface failed to open: ask the user to unplug/replug the receiver and click **Re-detect**; on Windows, toggle **General Settings → USB Receiver Takeover** off and back on. |
 | `keys.state: ready`, `voice.code: voice_channel_unavailable` | Keys work but the remote mic channel is closed: on Windows confirm the receiver shows **Taken Over** in General Settings; or switch **Voice Settings** to **Computer Microphone**. |
-| `voice.code: virtual_mic_missing` or `permissions.virtual_mic_installed: false` | Virtual microphone missing or not selected: guide the user through the virtual mic step in **Voice Settings**. |
+| `voice.code: virtual_mic_missing` or `permissions.virtual_mic_installed: false` | Virtual microphone missing or unregistered: guide the user through the virtual mic step in **Voice Settings**; on macOS (`v1.1.4+`) cold-boot missing registration can be fixed directly with the one-click **Reload Virtual Mic** button in Voice Settings or the Setup Guide. |
 | `voice.code: permission_missing` | macOS Bluetooth permission denied (needed for Category 3 voice over built-in Bluetooth): **System Settings → Privacy & Security → Bluetooth**, allow 10RemoteHub. |
-| `permissions.accessibility_granted: false` / `input_monitoring_granted: false` | macOS missing **Accessibility** (action execution) or **Input Monitoring** (reading standard remotes & press-test): enable in System Settings and restart the app. |
+| `permissions.accessibility_granted: false` / `input_monitoring_granted: false` | macOS missing **Accessibility** (action execution) or **Input Monitoring** (reading standard remotes & press-test): enable in System Settings and restart the app. Note: `v1.1.4+` uses official Apple Developer ID signing and notarization; existing users upgrading from `v1.1.3` or earlier get an automatic re-grant dialog and should click **Still not working?** once to clear stale entries (preserved on all future upgrades). |
 | UI warns external Bluetooth dongle cannot open (macOS) | External dongle initialization failed: ask the user to unplug/replug the dongle and click **Scan** again (only one auto-attempt per plug-in). |
 
 ### 4. First, Classify the Remote
 
 If the user's **Copy Help Request for AI** already contains `Remote Category: Category N` (or `遥控器类型：第 N 类`), use it directly. Otherwise ask the questions below **one at a time**. See [docs/REMOTE-TYPES.en.md](https://github.com/yizhixiaoheigou/10RemoteHub/blob/v1.1.4/v1/docs/REMOTE-TYPES.en.md) for the full test matrix.
 
-1. **Does the remote come with a small USB 2.4G receiver plugged into the PC?** Yes → **Category 1: 2.4G Receiver Remote** (e.g., `0416:0602` carrier set-top box remote; `0416:0601` / `XFDA200_A` is also supported, binds WinUSB on `MI_03` (voice) + `MI_04` (keys) on Windows like `0416:0602` — after upgrading from 1.1.x take the receiver over once more — and requires the 2.4G receiver for voice because its BLE side has no notify/audio channel).
-2. **Can it pair in system Bluetooth?** Cannot pair, OR pairs but the device picker reports the OS rejected its HID service (Windows Device Manager Code 10) → **Category 4: USB Bluetooth Dongle Direct Remote** (e.g., `0416:0300` carrier BLE remote, `2717:32B8` Xiaomi Universal Remote — `2717:32B8` pairs for keys, but needs direct dongle mode for full remote-mic audio).
+1. **Does the remote come with a small USB 2.4G receiver plugged into the PC?** Yes → **Category 1: 2.4G Receiver Remote** (dedicated receivers such as `0416:0602` and `0416:0601` / `XFDA200_A`, which bind WinUSB on `MI_01` consumer keys + `MI_03` voice + `MI_04` keys on Windows; `0416:0601` requires its 2.4G receiver for voice because its BLE side has no notify/audio channel; standard UAC USB-mic 2.4G remotes such as `1915:1025` work driver-free and must never use WinUSB takeover).
+2. **Can it pair in system Bluetooth?** Cannot pair, OR pairs but the device picker reports the OS rejected its HID service (Windows Device Manager Code 10) → **Category 4: USB Bluetooth Dongle Direct Remote** (e.g., `0416:0300` / `0416:0301` carrier BLE remotes, `2717:32B8` / `2717:32BA` Xiaomi Universal Remotes — `2717:32B8` / `2717:32BA` pair for keys, but need direct dongle mode for full remote-mic audio / Report 4 mic control).
 3. **After pairing, during the press-test, does every key respond?** Every key responds → **Category 2: Standard Bluetooth Remote** (e.g., `620A:0407` air mouse). Only some keys respond (e.g., D-pad works but Back/Volume don't, or only Voice responds) → **Category 3: Partially-Read Bluetooth Remote** (e.g., `18D1:9450` Google Remote).
 
-Known IDs map directly: `0416:0602` & `0416:0601` → 1, `620A:0407` → 2, `18D1:9450` → 3, `0416:0300` & `2717:32B8` → 4.
+Known IDs map directly: `0416:0602`, `0416:0601`, `1915:1025` → 1, `620A:0407` → 2, `18D1:9450` → 3, `0416:0300`, `0416:0301`, `2717:32B8`, `2717:32BA` → 4.
 
 When a user says "I plugged in a small USB dongle", clarify which kind: a **2.4G receiver** comes with and is paired to one specific remote (Category 1), whereas a **USB Bluetooth dongle** is a generic Bluetooth adapter for Category 3/4 remotes. They are not interchangeable.
 
@@ -112,19 +112,20 @@ Work from Step 1 downward; ask the user to verify one observable thing per step 
 - "Signal already bound to another position": Two physical buttons emit the same report — inspect raw reports via diagnostics. "Multiple signals received": press only one key at a time.
 
 **Step 4 — Keys learned, but pressing them does nothing**
-- macOS: Enable 10RemoteHub under **System Settings → Accessibility**.
-- Windows: Foreground window is running as Administrator (UIPI blocks non-elevated key injection) — test in a normal user window.
+- macOS: Enable 10RemoteHub under **System Settings → Accessibility** (if upgrading from self-signed `v1.1.3` or earlier to notarized `v1.1.4+` and already checked, click **Still not working?** once).
+- Windows: `v1.1.3+` bundles the WinUHid virtual keyboard driver so elevated Administrator windows and Doubao voice input work directly; if elevated windows still ignore keys, verify the Virtual Keyboard Driver status in **General Settings** or reinstall the latest setup package.
 
 **Step 5 — Voice input**
 1. Does pressing the voice key open your dictation / speech input UI? If not → the trigger shortcut in **Voice Settings** does not match your dictation app's hotkey.
 2. Dictation opens but produces no text → check **Voice Settings**:
    - **Computer Microphone**: make sure the dictation app uses your computer mic.
-   - **Remote Microphone**: set the dictation app's mic to **System Default**, or **CABLE Output** (Windows) / **10RemoteHub Microphone** (macOS).
+   - **Remote Microphone**: proprietary-voice remotes route through the virtual mic (set the dictation app's mic to **System Default**, or **CABLE Output** on Windows / **10RemoteHub Microphone** on macOS); standard USB-mic remotes (`1915:1025`, `usb_audio_mic`) need no virtual mic and temporarily switch the default input while dictating before restoring it afterwards.
 3. Still no text with Remote Microphone → inspect `logs/voice.log` (Windows `%LOCALAPPDATA%\RemoteHub\logs`, macOS `~/Library/Application Support/RemoteHub/logs`, or **General Settings → Export Logs**):
    - `ble start … ble end … chunks=N audio_ms=M`: shows whether remote audio reached the app (`chunks=0` means link/permission issue).
    - `vmic take self_unmuted=… volume_restored=… held_others=… default_mic=…` (Windows): `self_unmuted>0` confirms the app automatically unmuted itself when an IME tried to mute CABLE Input; `default_mic=already_virtual_before_take` or `restore_failed` means the user should switch their Windows default mic back to their real microphone in Sound Settings.
    - For `0416:0602` / `0416:0601` 2.4G receivers on Windows / Linux, also check `logs/usb-0416.log` (pipes, control frames, and command timing only — no audio payload; included automatically in **Export Logs**).
-4. Still unclear on Windows → enable **Voice Settings → Save Remote Mic Recording**, speak once, and compare the two WAV files (audio fed into virtual mic vs. audio received at CABLE Output). Also use **Check Virtual Mic** to verify the virtual audio path directly.
+4. If pressing the voice key or another button produces zero response (no toast and no voice stream in logs), ask the user to run **General Settings → Diagnostics → Record a Sample for Developer** (`v1.1.3+`), follow the prompts, and share the resulting desktop `.txt` file (lists raw key reports, receiver voice packets, stream open/close, and engine decisions with no audio or PC keyboard input).
+5. Still unclear on Windows → enable **Voice Settings → Save Remote Mic Recording**, speak once, and compare the two WAV files (audio fed into virtual mic vs. audio received at CABLE Output). Also use **Check Virtual Mic** to verify the virtual audio path directly.
 
 **⑥ Phone QR Remote**
 - Check `logs/phone-remote.log` (same folder): if "服务已启动，端口 N" shows N other than 8765, the original port was taken by another program and the app switched automatically — rescan the QR code on the phone.
