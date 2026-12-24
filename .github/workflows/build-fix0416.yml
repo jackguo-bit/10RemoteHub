@@ -17,10 +17,23 @@ jobs:
         run: |
           cat > /tmp/rebond-0416-0300.patch <<'PATCH_EOF'
           diff --git a/v1/crates/ble-hci-direct/src/collector.rs b/v1/crates/ble-hci-direct/src/collector.rs
-          index 569b6cb..34f57ef 100644
+          index 569b6cb..b419d4a 100644
           --- a/v1/crates/ble-hci-direct/src/collector.rs
           +++ b/v1/crates/ble-hci-direct/src/collector.rs
-          @@ -4363,21 +4363,25 @@ fn run_ble_supervisor(
+          @@ -4266,6 +4266,12 @@ fn run_ble_supervisor(
+                           "BLE 遥控器已断开，按遥控器任意键唤醒或重新连接。".into(),
+                           &on_event,
+                       );
+          +            // 0416:0300: the remote drops the link and wipes its own key every ~30s.
+          +            // Reopen the dongle now (HCI reset) so its controller does not stay stuck
+          +            // with stale link state when the next key press advertises.
+          +            if preferred_address.is_some() && !user_disconnected {
+          +                link = None;
+          +            }
+                       continue;
+                   }
+                   if active_conn.is_some() {
+          @@ -4363,21 +4369,25 @@ fn run_ble_supervisor(
                                                    Some(auto_deadline),
                                                )
                                            };
@@ -57,7 +70,7 @@ jobs:
                                                drop(conn_guard.take());
                                                std::thread::sleep(Duration::from_millis(160));
                                                let fresh_ch = l
-          @@ -4406,6 +4410,9 @@ fn run_ble_supervisor(
+          @@ -4406,6 +4416,9 @@ fn run_ble_supervisor(
                                                    &no_cancel,
                                                    Some(auto_deadline),
                                                )?;
@@ -67,7 +80,7 @@ jobs:
                                            }
                                            discover_hid_and_voice_gatt(
                                                l,
-          @@ -4553,7 +4560,11 @@ fn run_ble_supervisor(
+          @@ -4553,7 +4566,11 @@ fn run_ble_supervisor(
                                                    on_event(&peer_sid, SourceEvent::Battery(p));
                                                }
                                            }
